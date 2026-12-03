@@ -1648,13 +1648,34 @@ fn prune_session_diagnostics(
     if snapshot.provider == Provider::Agy {
         prune_session_map(&mut snapshot.session_summaries, current_session_ids, seen);
     }
-    snapshot.session_seen_unix.retain(|id, _| {
+    let keep = |snapshot: &ProviderSnapshot, id: &String| {
         snapshot.session_models.contains_key(id)
             || snapshot.session_contexts.contains_key(id)
             || snapshot.session_windows.contains_key(id)
             || snapshot.session_quota_scopes.contains_key(id)
             || (snapshot.provider == Provider::Agy && snapshot.session_summaries.contains_key(id))
-    });
+    };
+    // Agy: an untitled conversation keeps its seen time too, capped on its
+    // own, so `/statusline` off can tell whether an `agy-titles` file's
+    // conversation still reports.
+    let mut untitled = BTreeMap::new();
+    if snapshot.provider == Provider::Agy {
+        untitled = snapshot
+            .session_seen_unix
+            .iter()
+            .filter(|(id, _)| !keep(snapshot, id))
+            .map(|(id, seen)| (id.clone(), *seen))
+            .collect();
+        let seen = untitled.clone();
+        prune_session_map(&mut untitled, current_session_ids, &seen);
+    }
+    let kept: BTreeSet<String> = snapshot
+        .session_seen_unix
+        .keys()
+        .filter(|id| keep(snapshot, id) || untitled.contains_key(*id))
+        .cloned()
+        .collect();
+    snapshot.session_seen_unix.retain(|id, _| kept.contains(id));
 }
 
 /// Evict the least recently seen session (absent = 0, ties by key) until the

@@ -1058,10 +1058,6 @@ fn agy_session_title(
     if let Some(title) = agy_title_file(conversation) {
         // Same `/statusline` off rule as the statusLine titles: the newest
         // payload's conversation is live, others need a later observation.
-        // shortcut: seen times are kept only for conversations with a
-        // statusLine title, so while `/statusline` is off another live but
-        // untitled pane's file title hides too; keep seen times per
-        // conversation if that matters.
         return (newest_is_this || !stored.session_title_hidden(conversation)).then_some(title);
     }
     match newest {
@@ -4552,6 +4548,68 @@ mod tests {
                 Some("動いている会話")
             );
         });
+    }
+
+    /// `/statusline` off for A; B and C, untitled in statusLine, still
+    /// report. C's report must not hide B's file title.
+    #[test]
+    fn untitled_agy_conversations_that_still_report_keep_their_file_titles() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(&cache, &agy_payload("w1:p2", "conversation-live-b", None));
+        agy_hook(&cache, &agy_payload("w1:p3", "conversation-live-c", None));
+        agy_refresh(&cache);
+        let mailbox = cache
+            .load_statusline_observation(Provider::Agy)
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        let seen_b = mailbox.session_seen_unix["conversation-live-b"];
+        let mut snapshot = cache.load(Provider::Agy).unwrap().unwrap();
+        // Turned off before B and C last reported; A never did since.
+        snapshot.statusline_off_since = Some(seen_b - 1);
+        let state = dir.path().join("state");
+        let titles = state.join("agy-titles");
+        std::fs::create_dir_all(&titles).unwrap();
+        for (id, title) in [
+            ("conversation-live-a", "止めた会話"),
+            ("conversation-live-b", "続く会話B"),
+            ("conversation-live-c", "続く会話C"),
+        ] {
+            std::fs::write(titles.join(id), title).unwrap();
+        }
+        crate::prefs::testing::with_env(&[("XDG_STATE_HOME", Some(state.as_os_str()))], || {
+            let title = |id| agy_session_title(&cache, &snapshot, id);
+            assert_eq!(title("conversation-live-a"), None);
+            assert_eq!(title("conversation-live-b").as_deref(), Some("続く会話B"));
+            assert_eq!(title("conversation-live-c").as_deref(), Some("続く会話C"));
+        });
+    }
+
+    #[test]
+    fn untitled_agy_seen_times_are_capped() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        for index in 0..140 {
+            agy_hook(
+                &cache,
+                &agy_payload("w1:p1", &format!("conversation-untitled-{index}"), None),
+            );
+        }
+        let mailbox = cache
+            .load_statusline_observation(Provider::Agy)
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        let untitled = mailbox
+            .session_seen_unix
+            .keys()
+            .filter(|id| id.starts_with("conversation-untitled-"))
+            .count();
+        assert_eq!(untitled, 128);
+        assert!(mailbox
+            .session_seen_unix
+            .contains_key("conversation-untitled-139"));
     }
 
     #[test]
