@@ -187,7 +187,10 @@ than a wrong number.
   `conversation_id` in `session_summaries` and matched exactly against the
   pane's Herdr `agent_session` (`AgentPane::agy_conversation`), never the pane
   id or the sole-conversation bridge, so a pane that moves to an untitled
-  conversation shows none. Hidden while `/statusline` is off; capped at 128 by
+  conversation shows none. Publish reads it from the hook mailbox, not the
+  debounced snapshot, and the newest raw payload alone speaks for its own
+  conversation (an emptied title clears it; a pre-upgrade mailbox still
+  shows it). Hidden while `/statusline` is off; capped at 128 by
   conversation recency.
 - OMP stores all accounts in one sanitized provider report so a second pin
   does not lose its quota during debounce. Select by pin; keep a failed

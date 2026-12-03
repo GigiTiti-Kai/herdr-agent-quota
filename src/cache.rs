@@ -419,8 +419,13 @@ impl CacheStore {
                     .or_insert_with(|| context.clone());
             }
             // One mailbox serves every Agy pane: another pane's observation
-            // must not erase this pane's conversation title.
+            // must not erase this pane's conversation title. This payload
+            // alone speaks for its own conversation, an emptied title too.
+            let current = observation.get("conversation_id").and_then(Value::as_str);
             for (conversation_id, title) in &previous_snapshot.session_summaries {
+                if Some(conversation_id.as_str()) == current {
+                    continue;
+                }
                 snapshot
                     .session_summaries
                     .entry(conversation_id.clone())
