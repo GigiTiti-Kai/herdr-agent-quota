@@ -915,25 +915,26 @@ impl ProviderSnapshot {
     /// conversation shows none rather than the previous one's. Hidden while
     /// `/statusline` is off, when titles stop updating.
     pub fn session_title(&self, conversation_id: &str) -> Option<&str> {
-        if self.collector_disabled {
+        if self.session_title_hidden(conversation_id) {
             return None;
-        }
-        // Off while another Agy still reports: only a conversation observed
-        // after the toggle is live. Both times are whole seconds, so the same
-        // second is unknown order and counts as silenced (the next report of
-        // a live pane lands in a later second).
-        if let Some(off) = self.statusline_off_since {
-            if self
-                .session_seen_unix
-                .get(conversation_id)
-                .is_none_or(|seen| *seen <= off)
-            {
-                return None;
-            }
         }
         self.session_summaries
             .get(conversation_id)
             .map(String::as_str)
+    }
+
+    /// `/statusline` is off for this conversation, so no title of it shows.
+    pub fn session_title_hidden(&self, conversation_id: &str) -> bool {
+        // Off while another Agy still reports: only a conversation observed
+        // after the toggle is live. Both times are whole seconds, so the same
+        // second is unknown order and counts as silenced (the next report of
+        // a live pane lands in a later second).
+        self.collector_disabled
+            || self.statusline_off_since.is_some_and(|off| {
+                self.session_seen_unix
+                    .get(conversation_id)
+                    .is_none_or(|seen| *seen <= off)
+            })
     }
 
     /// Return freshness evidence for one Claude session-local quota window.

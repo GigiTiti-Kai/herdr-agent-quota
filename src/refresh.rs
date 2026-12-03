@@ -1040,17 +1040,55 @@ fn agy_session_title(
     if snapshot.collector_disabled {
         return None;
     }
-    let observation = cache.load_statusline_observation(Provider::Agy).ok()??;
-    match crate::providers::agy::conversation_title(&observation.payload) {
-        Some((id, title)) if id == conversation => title.map(str::to_string),
-        _ => {
-            // The mailbox's own titles, judged by this load's collector state.
-            let mut stored = observation.snapshot;
-            stored.collector_disabled = snapshot.collector_disabled;
-            stored.statusline_off_since = snapshot.statusline_off_since;
-            stored.session_title(conversation).map(str::to_string)
-        }
+    let observation = cache
+        .load_statusline_observation(Provider::Agy)
+        .ok()
+        .flatten();
+    // The mailbox's own titles and seen times, judged by this load's collector state.
+    let (payload, mut stored) = match observation {
+        Some(observation) => (Some(observation.payload), observation.snapshot),
+        None => (None, snapshot.clone()),
+    };
+    stored.collector_disabled = snapshot.collector_disabled;
+    stored.statusline_off_since = snapshot.statusline_off_since;
+    let newest = payload
+        .as_ref()
+        .and_then(crate::providers::agy::conversation_title);
+    let newest_is_this = newest.is_some_and(|(id, _)| id == conversation);
+    if let Some(title) = agy_title_file(conversation) {
+        // Same `/statusline` off rule as the statusLine titles: the newest
+        // payload's conversation is live, others need a later observation.
+        return (newest_is_this || !stored.session_title_hidden(conversation)).then_some(title);
     }
+    match newest {
+        Some((_, title)) if newest_is_this => title.map(str::to_string),
+        _ if payload.is_none() => None,
+        _ => stored.session_title(conversation).map(str::to_string),
+    }
+}
+
+/// The title `agy-title` wrote for `conversation`
+/// (`$XDG_STATE_HOME/agy-titles/<id>`, one line): Agy 1.5.23 leaves a renamed
+/// title out of its statusLine data. Unreadable, empty, or over 60 characters
+/// is no title.
+fn agy_title_file(conversation: &str) -> Option<String> {
+    // The id becomes a file name: same alphabet agy-title accepts.
+    if conversation.is_empty()
+        || !conversation
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|state| !state.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    let contents = std::fs::read_to_string(base.join("agy-titles").join(conversation)).ok()?;
+    let title = contents.lines().next()?.trim();
+    (!title.is_empty() && title.chars().count() <= 60).then(|| title.to_string())
 }
 
 fn resolved_pane_tokens(
@@ -1100,10 +1138,14 @@ fn resolved_pane_tokens(
                     }
                 }
                 let session_id = pane.session.as_ref().and_then(|session| session.id());
+                // Before Agy's first statusLine report there is no snapshot,
+                // but an `agy-titles` file can already name the conversation.
+                let unobserved = (provider == Provider::Agy && snapshot.is_none())
+                    .then(|| cache.unobserved(provider));
                 let session_title = pane
                     .agy_conversation
                     .as_deref()
-                    .zip(usable)
+                    .zip(usable.or(unobserved.as_ref()))
                     .and_then(|(conversation, snapshot)| {
                         agy_session_title(cache, snapshot, conversation)
                     })
@@ -1116,6 +1158,17 @@ fn resolved_pane_tokens(
                     session_id,
                     row,
                 )
+                // No snapshot yet: the title alone, with no quota rows, or
+                // its removal once the file or `/statusline` is gone.
+                .or_else(|| {
+                    let title_changes =
+                        !session_title.is_empty() || pane.tokens.contains_key("session_title");
+                    (unobserved.is_some() && title_changes).then(|| {
+                        let mut values = MetadataTokens::unavailable(provider, "");
+                        values.quota_error = None;
+                        values
+                    })
+                })
                 .map(|mut values| {
                     apply_metered(
                         cache.root(),
@@ -4086,6 +4139,10 @@ mod tests {
     fn agy_published_title(cache: &CacheStore, pane_id: &str, conversation: &str) -> String {
         let mut pane = test_pane_with_session(pane_id, Harness::Agy, pane_id);
         pane.agy_conversation = Some(conversation.to_string());
+        agy_published_title_of(cache, pane)
+    }
+
+    fn agy_published_title_of(cache: &CacheStore, mut pane: AgentPane) -> String {
         let resolved = route::resolve_with_identity(&pane);
         let tokens = resolved_pane_tokens(
             cache,
@@ -4364,6 +4421,195 @@ mod tests {
         agy_refresh(&cache);
         assert_eq!(agy_published_title(&cache, "w1:p2", "conversation-c"), "C");
         assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-a"), "A");
+    }
+
+    /// `agy-title` writes `agy-titles/<conversation id>`; it wins over the
+    /// statusLine title, and only for its own conversation.
+    #[test]
+    fn agy_title_file_wins_for_its_own_conversation_only() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-file-a", Some("Reply Study")),
+        );
+        agy_refresh(&cache);
+        let state = dir.path().join("state");
+        let titles = state.join("agy-titles");
+        std::fs::create_dir_all(&titles).unwrap();
+        crate::prefs::testing::with_env(&[("XDG_STATE_HOME", Some(state.as_os_str()))], || {
+            // No file: the statusLine title.
+            assert_eq!(
+                agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                "Reply Study"
+            );
+            // Another conversation's file is not this pane's.
+            std::fs::write(titles.join("conversation-file-b"), "別の会話\n").unwrap();
+            assert_eq!(
+                agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                "Reply Study"
+            );
+            // Its own file wins.
+            std::fs::write(titles.join("conversation-file-a"), "返信の練習\n").unwrap();
+            assert_eq!(
+                agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                "返信の練習"
+            );
+            // Empty or over 60 characters: back to the statusLine title.
+            for ignored in ["\n".to_string(), "あ".repeat(61)] {
+                std::fs::write(titles.join("conversation-file-a"), ignored).unwrap();
+                assert_eq!(
+                    agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                    "Reply Study"
+                );
+            }
+            std::fs::write(titles.join("conversation-file-a"), "あ".repeat(60)).unwrap();
+            assert_eq!(
+                agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                "あ".repeat(60)
+            );
+        });
+    }
+
+    /// Before Agy's first statusLine report there is no snapshot; the file
+    /// still names the conversation, unless `/statusline` is off.
+    #[test]
+    fn agy_title_file_shows_before_the_first_statusline_report() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let state = dir.path().join("state");
+        let titles = state.join("agy-titles");
+        std::fs::create_dir_all(&titles).unwrap();
+        std::fs::write(titles.join("conversation-file-first"), "最初の会話\n").unwrap();
+        let settings = dir.path().join("settings.json");
+        crate::prefs::testing::with_env(
+            &[
+                ("XDG_STATE_HOME", Some(state.as_os_str())),
+                ("AGY_SETTINGS_FILE", Some(settings.as_os_str())),
+            ],
+            || {
+                assert_eq!(
+                    agy_published_title(&cache, "w1:p1", "conversation-file-first"),
+                    "最初の会話"
+                );
+                std::fs::write(&settings, r#"{"statusLine":{"enabled":false}}"#).unwrap();
+                let mut pane = test_pane_with_session("w1:p1", Harness::Agy, "w1:p1");
+                pane.agy_conversation = Some("conversation-file-first".to_string());
+                let resolved = route::resolve_with_identity(&pane);
+                let tokens = resolved_pane_tokens(
+                    &cache,
+                    &mut pane,
+                    resolved,
+                    SUMMARY_NOW,
+                    RowStyle::default(),
+                    false,
+                )
+                .unwrap();
+                assert!(tokens.is_none(), "{tokens:?}");
+                // A title already published is taken back.
+                pane.tokens
+                    .insert("session_title".to_string(), "最初の会話".to_string());
+                assert_eq!(agy_published_title_of(&cache, pane), "");
+            },
+        );
+    }
+
+    /// `/statusline` off after A last reported; B still reports. A's file
+    /// title stays hidden, as its statusLine title does.
+    #[test]
+    fn another_panes_hook_does_not_revive_a_silenced_agy_title_file() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-file-off-a", Some("A")),
+        );
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p2", "conversation-file-off-b", Some("B")),
+        );
+        agy_refresh(&cache);
+        let mut snapshot = cache.load(Provider::Agy).unwrap().unwrap();
+        let seen_a = snapshot.session_seen_unix["conversation-file-off-a"];
+        snapshot.statusline_off_since = Some(seen_a);
+        let state = dir.path().join("state");
+        let titles = state.join("agy-titles");
+        std::fs::create_dir_all(&titles).unwrap();
+        std::fs::write(titles.join("conversation-file-off-a"), "止めた会話\n").unwrap();
+        std::fs::write(titles.join("conversation-file-off-b"), "動いている会話\n").unwrap();
+        crate::prefs::testing::with_env(&[("XDG_STATE_HOME", Some(state.as_os_str()))], || {
+            assert_eq!(
+                agy_session_title(&cache, &snapshot, "conversation-file-off-a"),
+                None
+            );
+            // B is the newest observation, so its file still shows.
+            assert_eq!(
+                agy_session_title(&cache, &snapshot, "conversation-file-off-b").as_deref(),
+                Some("動いている会話")
+            );
+        });
+    }
+
+    /// `/statusline` off for A; B and C, untitled in statusLine, still
+    /// report. C's report must not hide B's file title.
+    #[test]
+    fn untitled_agy_conversations_that_still_report_keep_their_file_titles() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(&cache, &agy_payload("w1:p2", "conversation-live-b", None));
+        agy_hook(&cache, &agy_payload("w1:p3", "conversation-live-c", None));
+        agy_refresh(&cache);
+        let mailbox = cache
+            .load_statusline_observation(Provider::Agy)
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        let seen_b = mailbox.session_seen_unix["conversation-live-b"];
+        let mut snapshot = cache.load(Provider::Agy).unwrap().unwrap();
+        // Turned off before B and C last reported; A never did since.
+        snapshot.statusline_off_since = Some(seen_b - 1);
+        let state = dir.path().join("state");
+        let titles = state.join("agy-titles");
+        std::fs::create_dir_all(&titles).unwrap();
+        for (id, title) in [
+            ("conversation-live-a", "止めた会話"),
+            ("conversation-live-b", "続く会話B"),
+            ("conversation-live-c", "続く会話C"),
+        ] {
+            std::fs::write(titles.join(id), title).unwrap();
+        }
+        crate::prefs::testing::with_env(&[("XDG_STATE_HOME", Some(state.as_os_str()))], || {
+            let title = |id| agy_session_title(&cache, &snapshot, id);
+            assert_eq!(title("conversation-live-a"), None);
+            assert_eq!(title("conversation-live-b").as_deref(), Some("続く会話B"));
+            assert_eq!(title("conversation-live-c").as_deref(), Some("続く会話C"));
+        });
+    }
+
+    #[test]
+    fn untitled_agy_seen_times_are_capped() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        for index in 0..140 {
+            agy_hook(
+                &cache,
+                &agy_payload("w1:p1", &format!("conversation-untitled-{index}"), None),
+            );
+        }
+        let mailbox = cache
+            .load_statusline_observation(Provider::Agy)
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        let untitled = mailbox
+            .session_seen_unix
+            .keys()
+            .filter(|id| id.starts_with("conversation-untitled-"))
+            .count();
+        assert_eq!(untitled, 128);
+        assert!(mailbox
+            .session_seen_unix
+            .contains_key("conversation-untitled-139"));
     }
 
     #[test]
