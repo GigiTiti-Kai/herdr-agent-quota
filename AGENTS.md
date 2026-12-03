@@ -194,7 +194,7 @@ than a wrong number.
   Agy refresh is never debounced while the mailbox is newer than the last
   attempt: it is a local read. Hidden while `/statusline` is off, per
   conversation: another Agy that still reports does not revive a title whose
-  conversation was last observed before the toggle. Capped at
+  conversation was last observed before the toggle or in its second. Capped at
   128 by conversation recency.
 - OMP stores all accounts in one sanitized provider report so a second pin
   does not lose its quota during debounce. Select by pin; keep a failed

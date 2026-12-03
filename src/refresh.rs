@@ -4338,8 +4338,15 @@ mod tests {
         agy_refresh(&cache);
         let mut snapshot = cache.load(Provider::Agy).unwrap().unwrap();
         let seen_a = snapshot.session_seen_unix["conversation-a"];
-        snapshot.statusline_off_since = Some(seen_a + 1);
-        assert_eq!(agy_session_title(&cache, &snapshot, "conversation-a"), None);
+        // Toggled in the same whole second as A's last report, and later.
+        for off in [seen_a, seen_a + 1] {
+            snapshot.statusline_off_since = Some(off);
+            assert_eq!(
+                agy_session_title(&cache, &snapshot, "conversation-a"),
+                None,
+                "off at {off}, A seen at {seen_a}"
+            );
+        }
         // B is the newest observation, so it is still live.
         assert_eq!(
             agy_session_title(&cache, &snapshot, "conversation-b").as_deref(),

@@ -919,12 +919,14 @@ impl ProviderSnapshot {
             return None;
         }
         // Off while another Agy still reports: only a conversation observed
-        // since the toggle is live.
+        // after the toggle is live. Both times are whole seconds, so the same
+        // second is unknown order and counts as silenced (the next report of
+        // a live pane lands in a later second).
         if let Some(off) = self.statusline_off_since {
             if self
                 .session_seen_unix
                 .get(conversation_id)
-                .is_none_or(|seen| *seen < off)
+                .is_none_or(|seen| *seen <= off)
             {
                 return None;
             }
@@ -2001,9 +2003,14 @@ mod tests {
             .session_seen_unix
             .insert("conversation-a".to_string(), 999);
         assert_eq!(snapshot.session_title("conversation-a"), None);
+        // Same second as the toggle: order unknown, so silenced.
         snapshot
             .session_seen_unix
             .insert("conversation-a".to_string(), 1_000);
+        assert_eq!(snapshot.session_title("conversation-a"), None);
+        snapshot
+            .session_seen_unix
+            .insert("conversation-a".to_string(), 1_001);
         assert_eq!(
             snapshot.session_title("conversation-a"),
             Some("Reply Study Command")
