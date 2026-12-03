@@ -52,6 +52,10 @@ pub struct CollectorState {
     /// is the newest evidence of the active model, whether or not the hook
     /// still runs; the snapshot decides per pane.
     pub settings_model: Option<(String, u64)>,
+    /// When `/statusline` was turned off (the `settings.json` write), while it
+    /// is off. Another Agy started earlier keeps reporting, so the file alone
+    /// cannot say which pane went quiet; the snapshot decides per pane.
+    pub statusline_off_since: Option<u64>,
 }
 
 /// Agy's `/statusline` toggle writes `enabled:false`; its pane-keyed
@@ -95,9 +99,11 @@ fn state_at(settings: &Path, observation: &Path) -> CollectorState {
         })
         .filter(|model| !model.is_empty())
         .zip(written);
+    let off = statusline_disabled(settings);
     CollectorState {
-        disabled: settings_newer && statusline_disabled(settings),
+        disabled: settings_newer && off,
         settings_model,
+        statusline_off_since: written.filter(|_| off),
     }
 }
 
@@ -244,6 +250,7 @@ mod tests {
             CollectorState {
                 disabled: true,
                 settings_model: model.clone(),
+                statusline_off_since: Some(1_000),
             }
         );
         // Another Agy's observation after the write keeps the model: whether
@@ -254,6 +261,7 @@ mod tests {
             CollectorState {
                 disabled: false,
                 settings_model: model,
+                statusline_off_since: Some(1_000),
             }
         );
         // No model key gives nothing to fall back on.
@@ -267,6 +275,7 @@ mod tests {
             CollectorState {
                 disabled: true,
                 settings_model: None,
+                statusline_off_since: Some(1_004),
             }
         );
     }

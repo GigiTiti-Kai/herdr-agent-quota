@@ -735,6 +735,10 @@ pub struct ProviderSnapshot {
     /// pane last observed before that write. Never persisted.
     #[serde(skip)]
     pub settings_model: Option<(String, u64)>,
+    /// Set on load while Agy's `/statusline` is off: when it was turned off.
+    /// A conversation not observed since then has gone quiet. Never persisted.
+    #[serde(skip)]
+    pub statusline_off_since: Option<u64>,
 }
 
 impl ProviderSnapshot {
@@ -760,6 +764,7 @@ impl ProviderSnapshot {
             account_id: None,
             collector_disabled: false,
             settings_model: None,
+            statusline_off_since: None,
         }
     }
 
@@ -912,6 +917,17 @@ impl ProviderSnapshot {
     pub fn session_title(&self, conversation_id: &str) -> Option<&str> {
         if self.collector_disabled {
             return None;
+        }
+        // Off while another Agy still reports: only a conversation observed
+        // since the toggle is live.
+        if let Some(off) = self.statusline_off_since {
+            if self
+                .session_seen_unix
+                .get(conversation_id)
+                .is_none_or(|seen| *seen < off)
+            {
+                return None;
+            }
         }
         self.session_summaries
             .get(conversation_id)
@@ -1976,6 +1992,22 @@ mod tests {
 
         snapshot.collector_disabled = true;
         assert_eq!(snapshot.session_title("conversation-a"), None);
+
+        // Off, but another Agy keeps the collector live: only a conversation
+        // observed since the toggle keeps its title.
+        snapshot.collector_disabled = false;
+        snapshot.statusline_off_since = Some(1_000);
+        snapshot
+            .session_seen_unix
+            .insert("conversation-a".to_string(), 999);
+        assert_eq!(snapshot.session_title("conversation-a"), None);
+        snapshot
+            .session_seen_unix
+            .insert("conversation-a".to_string(), 1_000);
+        assert_eq!(
+            snapshot.session_title("conversation-a"),
+            Some("Reply Study Command")
+        );
     }
 
     #[test]

@@ -1043,10 +1043,13 @@ fn agy_session_title(
     let observation = cache.load_statusline_observation(Provider::Agy).ok()??;
     match crate::providers::agy::conversation_title(&observation.payload) {
         Some((id, title)) if id == conversation => title.map(str::to_string),
-        _ => observation
-            .snapshot
-            .session_title(conversation)
-            .map(str::to_string),
+        _ => {
+            // The mailbox's own titles, judged by this load's collector state.
+            let mut stored = observation.snapshot;
+            stored.collector_disabled = snapshot.collector_disabled;
+            stored.statusline_off_since = snapshot.statusline_off_since;
+            stored.session_title(conversation).map(str::to_string)
+        }
     }
 }
 
@@ -4319,6 +4322,29 @@ mod tests {
             );
             assert_eq!(titles["conversation-b"], renamed, "round {round}");
         }
+    }
+
+    /// `/statusline` off after A last reported; B's Agy, started earlier,
+    /// still reports. B's hook must not bring A's title back.
+    #[test]
+    fn another_panes_hook_does_not_revive_a_silenced_agy_title() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-a", Some("A retained title")),
+        );
+        agy_hook(&cache, &agy_payload("w1:p2", "conversation-b", Some("B")));
+        agy_refresh(&cache);
+        let mut snapshot = cache.load(Provider::Agy).unwrap().unwrap();
+        let seen_a = snapshot.session_seen_unix["conversation-a"];
+        snapshot.statusline_off_since = Some(seen_a + 1);
+        assert_eq!(agy_session_title(&cache, &snapshot, "conversation-a"), None);
+        // B is the newest observation, so it is still live.
+        assert_eq!(
+            agy_session_title(&cache, &snapshot, "conversation-b").as_deref(),
+            Some("B")
+        );
     }
 
     #[test]

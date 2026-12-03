@@ -1238,6 +1238,7 @@ fn mark_collector_state(mut snapshot: ProviderSnapshot, observation: &Path) -> P
         let state = crate::configure::agy::collector_state(observation);
         snapshot.collector_disabled = state.disabled;
         snapshot.settings_model = state.settings_model;
+        snapshot.statusline_off_since = state.statusline_off_since;
     }
     snapshot
 }

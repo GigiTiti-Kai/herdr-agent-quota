@@ -192,7 +192,9 @@ than a wrong number.
   conversation (an emptied title clears it; a pre-upgrade mailbox still
   shows it, and the next observation carries it into the stored titles). An
   Agy refresh is never debounced while the mailbox is newer than the last
-  attempt: it is a local read. Hidden while `/statusline` is off; capped at
+  attempt: it is a local read. Hidden while `/statusline` is off, per
+  conversation: another Agy that still reports does not revive a title whose
+  conversation was last observed before the toggle. Capped at
   128 by conversation recency.
 - OMP stores all accounts in one sanitized provider report so a second pin
   does not lose its quota during debounce. Select by pin; keep a failed
