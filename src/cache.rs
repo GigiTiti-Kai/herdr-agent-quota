@@ -383,6 +383,19 @@ impl CacheStore {
         api_generation: Option<&str>,
     ) -> Result<()> {
         self.ensure()?;
+        // Panes' hooks overlap; without this, one merges from a mailbox the
+        // other is replacing and writes back a title or model it dropped.
+        let path = self
+            .root
+            .join(format!("{}.observation.lock", provider.source()));
+        let _lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .and_then(|file| file.lock().map(|()| file))
+            .with_context(|| format!("lock {}", path.display()))?;
         let session_id = statusline_session_id(observation);
         if let Some(session_id) = session_id {
             if let Some(cache) = snapshot
@@ -1045,15 +1058,16 @@ impl CacheStore {
         Ok(now_unix.saturating_sub(last) < interval_seconds)
     }
 
-    /// Whether the statusLine hook rewrote the mailbox after the last refresh
-    /// attempt (or there was none), i.e. a refresh has something new to read.
+    /// Whether the statusLine hook may have rewritten the mailbox since the
+    /// last refresh attempt (or there was none). Equal times count: a coarse
+    /// clock can stamp both alike, and a spare re-read is only a local read.
     pub fn statusline_newer_than_refresh(&self, provider: Provider) -> bool {
         let modified = |path: PathBuf| fs::metadata(path).and_then(|meta| meta.modified()).ok();
         match (
             modified(self.statusline_observation_path(provider)),
             modified(self.refresh_marker_path(provider)),
         ) {
-            (Some(observation), Some(attempt)) => observation > attempt,
+            (Some(observation), Some(attempt)) => observation >= attempt,
             (Some(_), None) => true,
             (None, _) => false,
         }

@@ -4237,6 +4237,9 @@ mod tests {
         assert!(
             !should_skip_fetch(&cache, Provider::Agy, false, now, PANE_DEBOUNCE_SECONDS).unwrap()
         );
+        // Past the clock's tick, so the attempt below is stamped after the
+        // hook (an equal stamp would only re-read once more).
+        std::thread::sleep(std::time::Duration::from_millis(20));
         refresh_selected(&cache, &[Provider::Agy], false, &[]).unwrap();
         assert_eq!(
             agy_published_title(&cache, "w1:p1", "conversation-a"),
@@ -4251,6 +4254,71 @@ mod tests {
             PANE_DEBOUNCE_SECONDS
         )
         .unwrap());
+    }
+
+    /// A coarse clock can stamp the hook's write and the last attempt alike.
+    #[test]
+    fn a_first_agy_observation_with_the_attempts_mtime_is_read() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let now = CacheStore::now_unix();
+        cache
+            .mark_refresh_account(Provider::Agy, now, None)
+            .unwrap();
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-a", Some("Equal mtime title")),
+        );
+        let attempt = std::fs::metadata(dir.path().join("agy-statusline.refresh"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("agy-statusline.observation.json"))
+            .unwrap()
+            .set_modified(attempt)
+            .unwrap();
+        refresh_selected(&cache, &[Provider::Agy], false, &[]).unwrap();
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-a"),
+            "Equal mtime title"
+        );
+    }
+
+    /// Two panes' hooks at once: neither may write back what the other
+    /// dropped or renamed.
+    #[test]
+    fn overlapping_agy_hooks_do_not_restore_a_dropped_title() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        for round in 0..40 {
+            agy_hook(
+                &cache,
+                &agy_payload("w1:p1", "conversation-a", Some("A old")),
+            );
+            let renamed = format!("B {round}");
+            std::thread::scope(|scope| {
+                scope.spawn(|| agy_hook(&cache, &agy_payload("w1:p1", "conversation-a", Some(""))));
+                scope.spawn(|| {
+                    agy_hook(
+                        &cache,
+                        &agy_payload("w1:p2", "conversation-b", Some(renamed.as_str())),
+                    )
+                });
+            });
+            let titles = cache
+                .load_statusline_observation(Provider::Agy)
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .session_summaries;
+            assert!(
+                !titles.contains_key("conversation-a"),
+                "round {round}: {titles:?}"
+            );
+            assert_eq!(titles["conversation-b"], renamed, "round {round}");
+        }
     }
 
     #[test]
