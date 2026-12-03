@@ -199,7 +199,8 @@ than a wrong number.
   `${XDG_STATE_HOME:-~/.local/state}/agy-titles/<conversation_id>` (one line)
   wins over the statusLine one, because Agy 1.5.23 leaves a renamed title out
   of its statusLine data; an unreadable, empty, or over-60-character file is
-  ignored.
+  ignored. The file shows before Agy's first statusLine report too, and
+  follows the same `/statusline` off rule.
 - OMP stores all accounts in one sanitized provider report so a second pin
   does not lose its quota during debounce. Select by pin; keep a failed
   account's old reading only while the report still identifies that account.
