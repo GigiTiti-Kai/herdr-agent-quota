@@ -1040,6 +1040,9 @@ fn agy_session_title(
     if snapshot.collector_disabled {
         return None;
     }
+    if let Some(title) = agy_title_file(conversation) {
+        return Some(title);
+    }
     let observation = cache.load_statusline_observation(Provider::Agy).ok()??;
     match crate::providers::agy::conversation_title(&observation.payload) {
         Some((id, title)) if id == conversation => title.map(str::to_string),
@@ -1051,6 +1054,30 @@ fn agy_session_title(
             stored.session_title(conversation).map(str::to_string)
         }
     }
+}
+
+/// The title `agy-title` wrote for `conversation`
+/// (`$XDG_STATE_HOME/agy-titles/<id>`, one line): Agy 1.5.23 leaves a renamed
+/// title out of its statusLine data. Unreadable, empty, or over 60 characters
+/// is no title.
+fn agy_title_file(conversation: &str) -> Option<String> {
+    // The id becomes a file name: same alphabet agy-title accepts.
+    if conversation.is_empty()
+        || !conversation
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|state| !state.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    let contents = std::fs::read_to_string(base.join("agy-titles").join(conversation)).ok()?;
+    let title = contents.lines().next()?.trim();
+    (!title.is_empty() && title.chars().count() <= 60).then(|| title.to_string())
 }
 
 fn resolved_pane_tokens(
@@ -4364,6 +4391,54 @@ mod tests {
         agy_refresh(&cache);
         assert_eq!(agy_published_title(&cache, "w1:p2", "conversation-c"), "C");
         assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-a"), "A");
+    }
+
+    /// `agy-title` writes `agy-titles/<conversation id>`; it wins over the
+    /// statusLine title, and only for its own conversation.
+    #[test]
+    fn agy_title_file_wins_for_its_own_conversation_only() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-file-a", Some("Reply Study")),
+        );
+        agy_refresh(&cache);
+        let state = dir.path().join("state");
+        let titles = state.join("agy-titles");
+        std::fs::create_dir_all(&titles).unwrap();
+        crate::prefs::testing::with_env(&[("XDG_STATE_HOME", Some(state.as_os_str()))], || {
+            // No file: the statusLine title.
+            assert_eq!(
+                agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                "Reply Study"
+            );
+            // Another conversation's file is not this pane's.
+            std::fs::write(titles.join("conversation-file-b"), "別の会話\n").unwrap();
+            assert_eq!(
+                agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                "Reply Study"
+            );
+            // Its own file wins.
+            std::fs::write(titles.join("conversation-file-a"), "返信の練習\n").unwrap();
+            assert_eq!(
+                agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                "返信の練習"
+            );
+            // Empty or over 60 characters: back to the statusLine title.
+            for ignored in ["\n".to_string(), "あ".repeat(61)] {
+                std::fs::write(titles.join("conversation-file-a"), ignored).unwrap();
+                assert_eq!(
+                    agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                    "Reply Study"
+                );
+            }
+            std::fs::write(titles.join("conversation-file-a"), "あ".repeat(60)).unwrap();
+            assert_eq!(
+                agy_published_title(&cache, "w1:p1", "conversation-file-a"),
+                "あ".repeat(60)
+            );
+        });
     }
 
     #[test]
