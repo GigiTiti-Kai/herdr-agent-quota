@@ -142,6 +142,15 @@ impl CacheStore {
         )))
     }
 
+    /// An empty snapshot carrying the current collector state, for a provider
+    /// that has never saved one (Agy before its first statusLine report).
+    pub fn unobserved(&self, provider: Provider) -> ProviderSnapshot {
+        mark_collector_state(
+            ProviderSnapshot::new(provider, Vec::new(), 0),
+            &self.statusline_observation_path(Provider::Agy),
+        )
+    }
+
     /// Load the snapshot of a target that is not a canonical collector.
     ///
     /// Scoped targets share a [`Provider`] with the canonical store they are
