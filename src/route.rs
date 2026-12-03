@@ -261,6 +261,7 @@ mod tests {
                 value: value.to_string(),
             }),
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,

@@ -1075,6 +1075,13 @@ fn resolved_pane_tokens(
                     }
                 }
                 let session_id = pane.session.as_ref().and_then(|session| session.id());
+                let session_title = pane
+                    .agy_conversation
+                    .as_deref()
+                    .zip(usable)
+                    .and_then(|(conversation, snapshot)| snapshot.session_title(conversation))
+                    .unwrap_or_default()
+                    .to_string();
                 tokens_for_loaded_snapshot(
                     provider,
                     snapshot.as_ref(),
@@ -1093,6 +1100,7 @@ fn resolved_pane_tokens(
                         now,
                         row,
                     );
+                    values.session_title = session_title;
                     PaneQuotaUpdate::Replace(Box::new(values))
                 })
             } else {
@@ -2698,6 +2706,7 @@ mod tests {
             harness,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -4008,6 +4017,149 @@ mod tests {
             saved.session_windows["sibling"],
             old.session_windows["sibling"]
         );
+    }
+
+    /// One Agy statusLine payload as the hook stores it: `session_id` is the
+    /// pane, `conversation_id` the chat Herdr reports as `agent_session`.
+    fn agy_payload(pane: &str, conversation: &str, title: Option<&str>) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "session_id": pane,
+            "conversation_id": conversation,
+            "model": {"display_name": "Gemini 3.8 Flash (High)"},
+            "quota": {"gemini-5h": {"remaining_fraction": 0.8, "reset_in_seconds": 3600}}
+        });
+        if let Some(title) = title {
+            payload["conversation_title"] = serde_json::json!(title);
+        }
+        payload
+    }
+
+    /// Hook mailbox, refresh save, then the publish values for a pane whose
+    /// Herdr `agent_session` is `conversation`.
+    fn agy_session_title(
+        cache: &CacheStore,
+        payloads: &[serde_json::Value],
+        pane_id: &str,
+        conversation: &str,
+    ) -> String {
+        for payload in payloads {
+            let snapshot = crate::providers::agy::parse_statusline(payload, SUMMARY_NOW).unwrap();
+            cache
+                .save_statusline_observation(Provider::Agy, snapshot, payload)
+                .unwrap();
+        }
+        if !payloads.is_empty() {
+            let fetched = load_statusline_snapshot(cache, Provider::Agy).unwrap();
+            cache
+                .save_preserving_context_for_session(
+                    fetched.snapshot,
+                    fetched.session_id.as_deref(),
+                )
+                .unwrap();
+        }
+        let mut pane = test_pane_with_session(pane_id, Harness::Agy, pane_id);
+        pane.agy_conversation = Some(conversation.to_string());
+        let resolved = route::resolve_with_identity(&pane);
+        let tokens = resolved_pane_tokens(
+            cache,
+            &mut pane,
+            resolved,
+            SUMMARY_NOW,
+            RowStyle::default(),
+            false,
+        )
+        .unwrap()
+        .expect("an Agy pane with a snapshot is rewritten");
+        match tokens.quota {
+            PaneQuotaUpdate::Replace(values) => values.session_title,
+            other => panic!("expected replaced values, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agy_pane_publishes_its_conversation_title() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let payload = agy_payload("w1:p1", "conversation-a", Some("Reply Study Command"));
+        assert_eq!(
+            agy_session_title(&cache, &[payload], "w1:p1", "conversation-a"),
+            "Reply Study Command"
+        );
+    }
+
+    #[test]
+    fn agy_title_does_not_follow_the_pane_into_an_untitled_conversation() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let a = agy_payload("w1:p1", "conversation-a", Some("A"));
+        assert_eq!(
+            agy_session_title(&cache, &[a], "w1:p1", "conversation-a"),
+            "A"
+        );
+        // Herdr already reports B while the mailbox still describes A.
+        assert_eq!(
+            agy_session_title(&cache, &[], "w1:p1", "conversation-b"),
+            ""
+        );
+        // B's own statusLine carries no title.
+        let b = agy_payload("w1:p1", "conversation-b", None);
+        assert_eq!(
+            agy_session_title(&cache, &[b], "w1:p1", "conversation-b"),
+            ""
+        );
+    }
+
+    #[test]
+    fn agy_titles_of_two_panes_survive_each_others_observations() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let payloads = [
+            agy_payload("w1:p1", "conversation-a", Some("A")),
+            agy_payload("w1:p2", "conversation-c", Some("C")),
+            agy_payload("w1:p1", "conversation-a", Some("A")),
+        ];
+        assert_eq!(
+            agy_session_title(&cache, &payloads, "w1:p2", "conversation-c"),
+            "C"
+        );
+        assert_eq!(
+            agy_session_title(&cache, &[], "w1:p1", "conversation-a"),
+            "A"
+        );
+    }
+
+    #[test]
+    fn agy_titles_are_capped_by_conversation_recency() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let mut snapshot = ProviderSnapshot::new(Provider::Agy, Vec::new(), 1).session_local();
+        for index in 0..crate::cache::MAX_STATUSLINE_SESSIONS {
+            let id = format!("old-{index:03}");
+            snapshot.session_summaries.insert(id.clone(), id.clone());
+            snapshot.session_seen_unix.insert(id, 10 + index as u64);
+        }
+        std::fs::write(
+            dir.path().join("agy-statusline.observation.json"),
+            serde_json::to_vec(&crate::cache::StatuslineObservation {
+                snapshot,
+                payload: serde_json::json!({}),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // Sorts before every old id, so key order alone would evict it.
+        let payload = agy_payload("w1:p1", "a-new", Some("New"));
+        assert_eq!(
+            agy_session_title(&cache, &[payload], "w1:p1", "a-new"),
+            "New"
+        );
+        let saved = cache.load(Provider::Agy).unwrap().unwrap();
+        assert_eq!(
+            saved.session_summaries.len(),
+            crate::cache::MAX_STATUSLINE_SESSIONS
+        );
+        assert!(!saved.session_summaries.contains_key("old-000"));
+        assert!(saved.session_summaries.contains_key("old-001"));
     }
 
     #[test]

@@ -182,6 +182,13 @@ than a wrong number.
   Rebuild old mailboxes from their raw payload, not merged profile windows.
 - Agy must identify the active pool or receive only one possible pool. Do not
   combine Gemini and third-party quotas for an unknown model.
+- Agy's statusLine `conversation_title` is published as `session_title`
+  (Herdr shows it instead of the terminal title). It is stored by
+  `conversation_id` in `session_summaries` and matched exactly against the
+  pane's Herdr `agent_session` (`AgentPane::agy_conversation`), never the pane
+  id or the sole-conversation bridge, so a pane that moves to an untitled
+  conversation shows none. Hidden while `/statusline` is off; capped at 128 by
+  conversation recency.
 - OMP stores all accounts in one sanitized provider report so a second pin
   does not lose its quota during debounce. Select by pin; keep a failed
   account's old reading only while the report still identifies that account.

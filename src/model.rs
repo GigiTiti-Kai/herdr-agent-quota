@@ -903,6 +903,21 @@ impl ProviderSnapshot {
         }
     }
 
+    /// Agy's own title for the conversation Herdr says a pane is running.
+    ///
+    /// Exact key only: unlike model and context, a title is never bridged to
+    /// the sole observed conversation, so a pane that moved to an untitled
+    /// conversation shows none rather than the previous one's. Hidden while
+    /// `/statusline` is off, when titles stop updating.
+    pub fn session_title(&self, conversation_id: &str) -> Option<&str> {
+        if self.collector_disabled {
+            return None;
+        }
+        self.session_summaries
+            .get(conversation_id)
+            .map(String::as_str)
+    }
+
     /// Return freshness evidence for one Claude session-local quota window.
     ///
     /// Other providers and non-session-local snapshots deliberately have no
@@ -1943,6 +1958,24 @@ mod tests {
                 .map(|context| context.used_percent),
             Some(3.427886962890625)
         );
+    }
+
+    #[test]
+    fn agy_disabled_collector_hides_the_session_title() {
+        let mut snapshot = ProviderSnapshot::new(Provider::Agy, Vec::new(), 1).session_local();
+        snapshot.session_summaries.insert(
+            "conversation-a".to_string(),
+            "Reply Study Command".to_string(),
+        );
+        assert_eq!(
+            snapshot.session_title("conversation-a"),
+            Some("Reply Study Command")
+        );
+        // Exact conversation only: the sole stored title is not borrowed.
+        assert_eq!(snapshot.session_title("conversation-b"), None);
+
+        snapshot.collector_disabled = true;
+        assert_eq!(snapshot.session_title("conversation-a"), None);
     }
 
     #[test]

@@ -40,7 +40,7 @@ const LOW_QUOTA_ALERTED_FILE: &str = "low-quota-alerted";
 /// alone: same-tab completions are reported `idle` while the TUI ring is
 /// still teal. This file is the plugin's own seen-state.
 const ICON_ATTENTION_FILE: &str = "icon-attention.json";
-const MAX_STATUSLINE_SESSIONS: usize = 128;
+pub(crate) const MAX_STATUSLINE_SESSIONS: usize = 128;
 
 /// Working / unseen pane ids for `$quota_icon_*` colour.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +418,14 @@ impl CacheStore {
                     .entry(session_id.clone())
                     .or_insert_with(|| context.clone());
             }
+            // One mailbox serves every Agy pane: another pane's observation
+            // must not erase this pane's conversation title.
+            for (conversation_id, title) in &previous_snapshot.session_summaries {
+                snapshot
+                    .session_summaries
+                    .entry(conversation_id.clone())
+                    .or_insert_with(|| title.clone());
+            }
         }
         if let Some(session_id) = session_id {
             if let Some(context) = snapshot.context.clone() {
@@ -439,9 +447,18 @@ impl CacheStore {
             quota_scope,
             Self::now_unix(),
         );
-        let current_session_ids = session_id
+        let mut current_session_ids = session_id
             .map(|session_id| vec![session_id.to_string()])
             .unwrap_or_default();
+        // Agy titles are keyed by conversation, which the hook does not use as
+        // its session id; stamp it so title eviction follows recency too.
+        if let Some(conversation_id) = observation
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .filter(|id| provider == Provider::Agy && !id.is_empty() && Some(*id) != session_id)
+        {
+            current_session_ids.push(conversation_id.to_string());
+        }
         prune_session_diagnostics(&mut snapshot, &current_session_ids, Self::now_unix());
         let saved = StatuslineObservation {
             snapshot,
@@ -1570,11 +1587,16 @@ fn prune_session_diagnostics(
             .values()
             .any(|mapped| mapped == scope)
     });
+    // Agy titles only: other providers' summaries keep their own lifetime.
+    if snapshot.provider == Provider::Agy {
+        prune_session_map(&mut snapshot.session_summaries, current_session_ids, seen);
+    }
     snapshot.session_seen_unix.retain(|id, _| {
         snapshot.session_models.contains_key(id)
             || snapshot.session_contexts.contains_key(id)
             || snapshot.session_windows.contains_key(id)
             || snapshot.session_quota_scopes.contains_key(id)
+            || (snapshot.provider == Provider::Agy && snapshot.session_summaries.contains_key(id))
     });
 }
 
