@@ -1743,6 +1743,11 @@ fn should_skip_fetch_within(
     mtime: Option<u64>,
     interval: u64,
 ) -> Result<bool> {
+    // Agy's fetch only reads the hook's local mailbox; never hold back what
+    // the hook wrote since the last attempt (a first title, a new quota).
+    if provider == Provider::Agy && cache.statusline_newer_than_refresh(provider) {
+        return Ok(false);
+    }
     let snapshot = cache.load(provider)?;
     let debounced = cache.should_debounce(provider, now_unix, interval)?;
     // A pane-less provider is held to one attempt per interval even when its
@@ -4184,6 +4189,68 @@ mod tests {
             agy_published_title(&cache, "w1:p1", "conversation-a"),
             "Pre-upgrade title"
         );
+    }
+
+    /// A pre-upgrade title lives only in the raw payload, which the next
+    /// pane's hook replaces; it must outlive that.
+    #[test]
+    fn a_pre_upgrade_agy_title_survives_another_panes_hook() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let payload = agy_payload("w1:p1", "conversation-a", Some("Pre-upgrade title"));
+        let mut snapshot = crate::providers::agy::parse_statusline(&payload, SUMMARY_NOW).unwrap();
+        snapshot.session_summaries.clear();
+        std::fs::write(
+            dir.path().join("agy-statusline.observation.json"),
+            serde_json::to_vec(&crate::cache::StatuslineObservation { snapshot, payload }).unwrap(),
+        )
+        .unwrap();
+        agy_refresh(&cache);
+        agy_hook(&cache, &agy_payload("w1:p2", "conversation-c", Some("C")));
+        agy_refresh(&cache);
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-a"),
+            "Pre-upgrade title"
+        );
+        assert_eq!(agy_published_title(&cache, "w1:p2", "conversation-c"), "C");
+    }
+
+    /// No saved snapshot yet and the last attempt is inside the debounce:
+    /// the hook's first observation is still read by a plain refresh.
+    #[test]
+    fn a_first_agy_observation_is_read_inside_the_debounce() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let now = CacheStore::now_unix();
+        // An earlier refresh found no mailbox and recorded its attempt.
+        cache
+            .mark_refresh_account(Provider::Agy, now, None)
+            .unwrap();
+        assert!(
+            should_skip_fetch(&cache, Provider::Agy, false, now, PANE_DEBOUNCE_SECONDS).unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-a", Some("First title")),
+        );
+        assert!(
+            !should_skip_fetch(&cache, Provider::Agy, false, now, PANE_DEBOUNCE_SECONDS).unwrap()
+        );
+        refresh_selected(&cache, &[Provider::Agy], false, &[]).unwrap();
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-a"),
+            "First title"
+        );
+        // Nothing new since that read: the debounce holds again.
+        assert!(should_skip_fetch(
+            &cache,
+            Provider::Agy,
+            false,
+            CacheStore::now_unix(),
+            PANE_DEBOUNCE_SECONDS
+        )
+        .unwrap());
     }
 
     #[test]

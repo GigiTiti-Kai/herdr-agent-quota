@@ -431,6 +431,20 @@ impl CacheStore {
                     .entry(conversation_id.clone())
                     .or_insert_with(|| title.clone());
             }
+            // A mailbox written before titles were stored has its title only
+            // in the raw payload this one replaces: keep it for that chat.
+            if let Some(previous) = previous.as_ref().filter(|_| provider == Provider::Agy) {
+                if let Some((id, Some(title))) =
+                    crate::providers::agy::conversation_title(&previous.payload)
+                {
+                    if Some(id) != current {
+                        snapshot
+                            .session_summaries
+                            .entry(id.to_string())
+                            .or_insert_with(|| title.to_string());
+                    }
+                }
+            }
         }
         if let Some(session_id) = session_id {
             if let Some(context) = snapshot.context.clone() {
@@ -1029,6 +1043,20 @@ impl CacheStore {
             return Ok(false);
         };
         Ok(now_unix.saturating_sub(last) < interval_seconds)
+    }
+
+    /// Whether the statusLine hook rewrote the mailbox after the last refresh
+    /// attempt (or there was none), i.e. a refresh has something new to read.
+    pub fn statusline_newer_than_refresh(&self, provider: Provider) -> bool {
+        let modified = |path: PathBuf| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        match (
+            modified(self.statusline_observation_path(provider)),
+            modified(self.refresh_marker_path(provider)),
+        ) {
+            (Some(observation), Some(attempt)) => observation > attempt,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
     }
 
     pub fn mark_refresh(&self, provider: Provider, now_unix: u64) -> Result<()> {
