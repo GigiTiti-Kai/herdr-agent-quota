@@ -4563,6 +4563,47 @@ mod tests {
         assert!(metadata_report_names(&pane, &untitled).contains(&"session_title"));
     }
 
+    /// The fullest Agy pane is over Herdr's 16-name budget; a new title still
+    /// goes out, because unchanged window rows are given up first.
+    #[test]
+    fn a_new_session_title_survives_the_report_budget() {
+        let mut pane = group_pane("w1:p1", "001");
+        pane.harness = Harness::Agy;
+        pane.tokens = [
+            "quota_group",
+            "quota_group_tail",
+            "quota_icon",
+            "quota_provider",
+            "quota_model",
+            "quota_provider_model",
+            "quota_topic",
+            "quota_context",
+            "quota_cache",
+            "quota_cache_ttl",
+            "quota_cache_state",
+            "quota_5h_normal",
+            "quota_week_normal",
+            "quota_week_scoped_normal",
+            "quota_month_normal",
+            HEADROOM_TOKEN,
+            STACK_TOKEN,
+            NEST_GAP_TOKEN,
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), "x".to_string()))
+        .collect();
+        let mut desired = pane.tokens.clone();
+        desired.insert(
+            SESSION_TITLE_TOKEN.to_string(),
+            "Reply Study Command".to_string(),
+        );
+        // A window that moved in the same pass is the one that lags instead.
+        desired.insert("quota_5h_normal".to_string(), "y".to_string());
+        let names = metadata_report_names(&pane, &desired);
+        assert_eq!(names.len(), MAX_METADATA_TOKENS);
+        assert!(names.contains(&SESSION_TITLE_TOKEN), "{names:?}");
+    }
+
     /// An Agy pane's icon carries its own pool's band; status still wins in
     /// config order, and an icon-only pass keeps the tag without a write.
     #[test]
