@@ -1028,6 +1028,31 @@ fn apply_session_summary(pane: &mut AgentPane, summary: &str) {
     }
 }
 
+/// Agy's title for `conversation`, read from the hook mailbox: the saved
+/// snapshot is debounced, and a mailbox written before titles were stored
+/// still has the newest raw payload. That payload alone speaks for its own
+/// conversation, an emptied title too; others use the stored titles.
+fn agy_session_title(
+    cache: &CacheStore,
+    snapshot: &ProviderSnapshot,
+    conversation: &str,
+) -> Option<String> {
+    if snapshot.collector_disabled {
+        return None;
+    }
+    let observation = cache.load_statusline_observation(Provider::Agy).ok()??;
+    match crate::providers::agy::conversation_title(&observation.payload) {
+        Some((id, title)) if id == conversation => title.map(str::to_string),
+        _ => {
+            // The mailbox's own titles, judged by this load's collector state.
+            let mut stored = observation.snapshot;
+            stored.collector_disabled = snapshot.collector_disabled;
+            stored.statusline_off_since = snapshot.statusline_off_since;
+            stored.session_title(conversation).map(str::to_string)
+        }
+    }
+}
+
 fn resolved_pane_tokens(
     cache: &CacheStore,
     pane: &mut AgentPane,
@@ -1075,6 +1100,14 @@ fn resolved_pane_tokens(
                     }
                 }
                 let session_id = pane.session.as_ref().and_then(|session| session.id());
+                let session_title = pane
+                    .agy_conversation
+                    .as_deref()
+                    .zip(usable)
+                    .and_then(|(conversation, snapshot)| {
+                        agy_session_title(cache, snapshot, conversation)
+                    })
+                    .unwrap_or_default();
                 tokens_for_loaded_snapshot(
                     provider,
                     snapshot.as_ref(),
@@ -1093,6 +1126,7 @@ fn resolved_pane_tokens(
                         now,
                         row,
                     );
+                    values.session_title = session_title;
                     PaneQuotaUpdate::Replace(Box::new(values))
                 })
             } else {
@@ -1712,6 +1746,11 @@ fn should_skip_fetch_within(
     mtime: Option<u64>,
     interval: u64,
 ) -> Result<bool> {
+    // Agy's fetch only reads the hook's local mailbox; never hold back what
+    // the hook wrote since the last attempt (a first title, a new quota).
+    if provider == Provider::Agy && cache.statusline_newer_than_refresh(provider) {
+        return Ok(false);
+    }
     let snapshot = cache.load(provider)?;
     let debounced = cache.should_debounce(provider, now_unix, interval)?;
     // A pane-less provider is held to one attempt per interval even when its
@@ -2698,6 +2737,7 @@ mod tests {
             harness,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -4008,6 +4048,354 @@ mod tests {
             saved.session_windows["sibling"],
             old.session_windows["sibling"]
         );
+    }
+
+    /// One Agy statusLine payload as the hook stores it: `session_id` is the
+    /// pane, `conversation_id` the chat Herdr reports as `agent_session`.
+    fn agy_payload(pane: &str, conversation: &str, title: Option<&str>) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "session_id": pane,
+            "conversation_id": conversation,
+            "model": {"display_name": "Gemini 3.8 Flash (High)"},
+            "quota": {"gemini-5h": {"remaining_fraction": 0.8, "reset_in_seconds": 3600}}
+        });
+        if let Some(title) = title {
+            payload["conversation_title"] = serde_json::json!(title);
+        }
+        payload
+    }
+
+    /// What the statusLine hook does with one payload.
+    fn agy_hook(cache: &CacheStore, payload: &serde_json::Value) {
+        let snapshot = crate::providers::agy::parse_statusline(payload, SUMMARY_NOW).unwrap();
+        cache
+            .save_statusline_observation(Provider::Agy, snapshot, payload)
+            .unwrap();
+    }
+
+    /// An undebounced refresh: the mailbox becomes the saved snapshot.
+    fn agy_refresh(cache: &CacheStore) {
+        let fetched = load_statusline_snapshot(cache, Provider::Agy).unwrap();
+        cache
+            .save_preserving_context_for_session(fetched.snapshot, fetched.session_id.as_deref())
+            .unwrap();
+    }
+
+    /// The publish values for a pane whose Herdr `agent_session` is
+    /// `conversation`.
+    fn agy_published_title(cache: &CacheStore, pane_id: &str, conversation: &str) -> String {
+        let mut pane = test_pane_with_session(pane_id, Harness::Agy, pane_id);
+        pane.agy_conversation = Some(conversation.to_string());
+        let resolved = route::resolve_with_identity(&pane);
+        let tokens = resolved_pane_tokens(
+            cache,
+            &mut pane,
+            resolved,
+            SUMMARY_NOW,
+            RowStyle::default(),
+            false,
+        )
+        .unwrap()
+        .expect("an Agy pane with a snapshot is rewritten");
+        match tokens.quota {
+            PaneQuotaUpdate::Replace(values) => values.session_title,
+            other => panic!("expected replaced values, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agy_pane_publishes_its_conversation_title() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-a", Some("Reply Study Command")),
+        );
+        agy_refresh(&cache);
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-a"),
+            "Reply Study Command"
+        );
+    }
+
+    #[test]
+    fn agy_title_does_not_follow_the_pane_into_an_untitled_conversation() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(&cache, &agy_payload("w1:p1", "conversation-a", Some("A")));
+        agy_refresh(&cache);
+        assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-a"), "A");
+        // Herdr already reports B while the mailbox still describes A.
+        assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-b"), "");
+        // B's own statusLine carries no title.
+        agy_hook(&cache, &agy_payload("w1:p1", "conversation-b", None));
+        agy_refresh(&cache);
+        assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-b"), "");
+    }
+
+    #[test]
+    fn an_emptied_agy_title_is_dropped_for_its_own_conversation() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(&cache, &agy_payload("w1:p1", "conversation-a", Some("A")));
+        agy_refresh(&cache);
+        agy_hook(&cache, &agy_payload("w1:p1", "conversation-a", Some("")));
+        // Before the debounced refresh, and after it.
+        assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-a"), "");
+        agy_refresh(&cache);
+        assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-a"), "");
+        // Another pane's observation does not bring it back either.
+        agy_hook(&cache, &agy_payload("w1:p2", "conversation-c", Some("C")));
+        agy_refresh(&cache);
+        assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-a"), "");
+        assert!(!cache
+            .load(Provider::Agy)
+            .unwrap()
+            .unwrap()
+            .session_summaries
+            .contains_key("conversation-a"));
+    }
+
+    /// The saved snapshot is debounced; a title the hook just wrote is not.
+    #[test]
+    fn a_new_agy_title_is_published_before_the_debounced_refresh() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(&cache, &agy_payload("w1:p1", "conversation-b", None));
+        agy_refresh(&cache);
+        assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-b"), "");
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-b", Some("B title")),
+        );
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-b"),
+            "B title"
+        );
+    }
+
+    /// A mailbox from before titles were stored still has the raw payload.
+    #[test]
+    fn an_agy_title_in_a_pre_upgrade_mailbox_is_published() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let payload = agy_payload("w1:p1", "conversation-a", Some("Pre-upgrade title"));
+        let mut snapshot = crate::providers::agy::parse_statusline(&payload, SUMMARY_NOW).unwrap();
+        snapshot.session_summaries.clear();
+        std::fs::write(
+            dir.path().join("agy-statusline.observation.json"),
+            serde_json::to_vec(&crate::cache::StatuslineObservation { snapshot, payload }).unwrap(),
+        )
+        .unwrap();
+        agy_refresh(&cache);
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-a"),
+            "Pre-upgrade title"
+        );
+    }
+
+    /// A pre-upgrade title lives only in the raw payload, which the next
+    /// pane's hook replaces; it must outlive that.
+    #[test]
+    fn a_pre_upgrade_agy_title_survives_another_panes_hook() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let payload = agy_payload("w1:p1", "conversation-a", Some("Pre-upgrade title"));
+        let mut snapshot = crate::providers::agy::parse_statusline(&payload, SUMMARY_NOW).unwrap();
+        snapshot.session_summaries.clear();
+        std::fs::write(
+            dir.path().join("agy-statusline.observation.json"),
+            serde_json::to_vec(&crate::cache::StatuslineObservation { snapshot, payload }).unwrap(),
+        )
+        .unwrap();
+        agy_refresh(&cache);
+        agy_hook(&cache, &agy_payload("w1:p2", "conversation-c", Some("C")));
+        agy_refresh(&cache);
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-a"),
+            "Pre-upgrade title"
+        );
+        assert_eq!(agy_published_title(&cache, "w1:p2", "conversation-c"), "C");
+    }
+
+    /// No saved snapshot yet and the last attempt is inside the debounce:
+    /// the hook's first observation is still read by a plain refresh.
+    #[test]
+    fn a_first_agy_observation_is_read_inside_the_debounce() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let now = CacheStore::now_unix();
+        // An earlier refresh found no mailbox and recorded its attempt.
+        cache
+            .mark_refresh_account(Provider::Agy, now, None)
+            .unwrap();
+        assert!(
+            should_skip_fetch(&cache, Provider::Agy, false, now, PANE_DEBOUNCE_SECONDS).unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-a", Some("First title")),
+        );
+        assert!(
+            !should_skip_fetch(&cache, Provider::Agy, false, now, PANE_DEBOUNCE_SECONDS).unwrap()
+        );
+        // Past the clock's tick, so the attempt below is stamped after the
+        // hook (an equal stamp would only re-read once more).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        refresh_selected(&cache, &[Provider::Agy], false, &[]).unwrap();
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-a"),
+            "First title"
+        );
+        // Nothing new since that read: the debounce holds again.
+        assert!(should_skip_fetch(
+            &cache,
+            Provider::Agy,
+            false,
+            CacheStore::now_unix(),
+            PANE_DEBOUNCE_SECONDS
+        )
+        .unwrap());
+    }
+
+    /// A coarse clock can stamp the hook's write and the last attempt alike.
+    #[test]
+    fn a_first_agy_observation_with_the_attempts_mtime_is_read() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let now = CacheStore::now_unix();
+        cache
+            .mark_refresh_account(Provider::Agy, now, None)
+            .unwrap();
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-a", Some("Equal mtime title")),
+        );
+        let attempt = std::fs::metadata(dir.path().join("agy-statusline.refresh"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("agy-statusline.observation.json"))
+            .unwrap()
+            .set_modified(attempt)
+            .unwrap();
+        refresh_selected(&cache, &[Provider::Agy], false, &[]).unwrap();
+        assert_eq!(
+            agy_published_title(&cache, "w1:p1", "conversation-a"),
+            "Equal mtime title"
+        );
+    }
+
+    /// Two panes' hooks at once: neither may write back what the other
+    /// dropped or renamed.
+    #[test]
+    fn overlapping_agy_hooks_do_not_restore_a_dropped_title() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        for round in 0..40 {
+            agy_hook(
+                &cache,
+                &agy_payload("w1:p1", "conversation-a", Some("A old")),
+            );
+            let renamed = format!("B {round}");
+            std::thread::scope(|scope| {
+                scope.spawn(|| agy_hook(&cache, &agy_payload("w1:p1", "conversation-a", Some(""))));
+                scope.spawn(|| {
+                    agy_hook(
+                        &cache,
+                        &agy_payload("w1:p2", "conversation-b", Some(renamed.as_str())),
+                    )
+                });
+            });
+            let titles = cache
+                .load_statusline_observation(Provider::Agy)
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .session_summaries;
+            assert!(
+                !titles.contains_key("conversation-a"),
+                "round {round}: {titles:?}"
+            );
+            assert_eq!(titles["conversation-b"], renamed, "round {round}");
+        }
+    }
+
+    /// `/statusline` off after A last reported; B's Agy, started earlier,
+    /// still reports. B's hook must not bring A's title back.
+    #[test]
+    fn another_panes_hook_does_not_revive_a_silenced_agy_title() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(
+            &cache,
+            &agy_payload("w1:p1", "conversation-a", Some("A retained title")),
+        );
+        agy_hook(&cache, &agy_payload("w1:p2", "conversation-b", Some("B")));
+        agy_refresh(&cache);
+        let mut snapshot = cache.load(Provider::Agy).unwrap().unwrap();
+        let seen_a = snapshot.session_seen_unix["conversation-a"];
+        // Toggled in the same whole second as A's last report, and later.
+        for off in [seen_a, seen_a + 1] {
+            snapshot.statusline_off_since = Some(off);
+            assert_eq!(
+                agy_session_title(&cache, &snapshot, "conversation-a"),
+                None,
+                "off at {off}, A seen at {seen_a}"
+            );
+        }
+        // B is the newest observation, so it is still live.
+        assert_eq!(
+            agy_session_title(&cache, &snapshot, "conversation-b").as_deref(),
+            Some("B")
+        );
+    }
+
+    #[test]
+    fn agy_titles_of_two_panes_survive_each_others_observations() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        agy_hook(&cache, &agy_payload("w1:p1", "conversation-a", Some("A")));
+        agy_hook(&cache, &agy_payload("w1:p2", "conversation-c", Some("C")));
+        agy_hook(&cache, &agy_payload("w1:p1", "conversation-a", Some("A")));
+        agy_refresh(&cache);
+        assert_eq!(agy_published_title(&cache, "w1:p2", "conversation-c"), "C");
+        assert_eq!(agy_published_title(&cache, "w1:p1", "conversation-a"), "A");
+    }
+
+    #[test]
+    fn agy_titles_are_capped_by_conversation_recency() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let mut snapshot = ProviderSnapshot::new(Provider::Agy, Vec::new(), 1).session_local();
+        for index in 0..crate::cache::MAX_STATUSLINE_SESSIONS {
+            let id = format!("old-{index:03}");
+            snapshot.session_summaries.insert(id.clone(), id.clone());
+            snapshot.session_seen_unix.insert(id, 10 + index as u64);
+        }
+        std::fs::write(
+            dir.path().join("agy-statusline.observation.json"),
+            serde_json::to_vec(&crate::cache::StatuslineObservation {
+                snapshot,
+                payload: serde_json::json!({}),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // Sorts before every old id, so key order alone would evict it.
+        agy_hook(&cache, &agy_payload("w1:p1", "a-new", Some("New")));
+        agy_refresh(&cache);
+        assert_eq!(agy_published_title(&cache, "w1:p1", "a-new"), "New");
+        let saved = cache.load(Provider::Agy).unwrap().unwrap();
+        assert_eq!(
+            saved.session_summaries.len(),
+            crate::cache::MAX_STATUSLINE_SESSIONS
+        );
+        assert!(!saved.session_summaries.contains_key("old-000"));
+        assert!(saved.session_summaries.contains_key("old-001"));
     }
 
     #[test]

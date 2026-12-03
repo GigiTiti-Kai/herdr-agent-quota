@@ -190,15 +190,31 @@ pub fn parse_statusline(
         }
     }
 
-    Ok(
-        ProviderSnapshot::new(Provider::Agy, windows, fetched_at_unix)
-            // StatusLine evidence remains conversation-local in the cache.
-            // `ProviderSnapshot` only bridges a mismatched Herdr subagent id
-            // when exactly one Agy conversation is observable.
-            .session_local()
-            .with_model(model)
-            .with_context(context),
-    )
+    let mut snapshot = ProviderSnapshot::new(Provider::Agy, windows, fetched_at_unix)
+        // StatusLine evidence remains conversation-local in the cache.
+        // `ProviderSnapshot` only bridges a mismatched Herdr subagent id
+        // when exactly one Agy conversation is observable.
+        .session_local()
+        .with_model(model)
+        .with_context(context);
+    // Keyed by the conversation, not the session the hook rewrites to the
+    // pane id: Herdr's `agent_session` for the pane is that conversation.
+    if let Some((id, Some(title))) = conversation_title(value) {
+        snapshot
+            .session_summaries
+            .insert(id.to_string(), title.to_string());
+    }
+    Ok(snapshot)
+}
+
+/// The payload's conversation and its title, `None` when untitled or empty.
+pub(crate) fn conversation_title(value: &Value) -> Option<(&str, Option<&str>)> {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::trim);
+    let id = text("conversation_id").filter(|id| !id.is_empty())?;
+    Some((
+        id,
+        text("conversation_title").filter(|title| !title.is_empty()),
+    ))
 }
 
 fn parse_window(

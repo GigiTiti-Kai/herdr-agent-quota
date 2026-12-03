@@ -265,6 +265,8 @@ pub struct MetadataTokens {
     /// will hit first is the one worth sorting and warning on, and for a
     /// weekly plan that is often the 7d window.
     pub quota_headroom: Option<u8>,
+    /// Agy's title for the pane's conversation; empty publishes no token.
+    pub session_title: String,
     /// The footer row this pane supplies in summary mode; `None` when the
     /// summary is off or the pane has nothing to show.
     pub account: Option<AccountSummary>,
@@ -487,6 +489,7 @@ impl MetadataTokens {
             } else {
                 headroom(windows, fields)
             },
+            session_title: String::new(),
             account: None,
         };
         let failure = refresh_failure_note(snapshot, now_unix);
@@ -599,6 +602,7 @@ impl MetadataTokens {
             quota_error: Some(reason.into().chars().take(80).collect()),
             quota_icon_severity: None,
             quota_headroom: None,
+            session_title: String::new(),
             account: None,
         }
     }

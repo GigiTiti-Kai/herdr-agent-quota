@@ -40,7 +40,7 @@ const LOW_QUOTA_ALERTED_FILE: &str = "low-quota-alerted";
 /// alone: same-tab completions are reported `idle` while the TUI ring is
 /// still teal. This file is the plugin's own seen-state.
 const ICON_ATTENTION_FILE: &str = "icon-attention.json";
-const MAX_STATUSLINE_SESSIONS: usize = 128;
+pub(crate) const MAX_STATUSLINE_SESSIONS: usize = 128;
 
 /// Working / unseen pane ids for `$quota_icon_*` colour.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +383,19 @@ impl CacheStore {
         api_generation: Option<&str>,
     ) -> Result<()> {
         self.ensure()?;
+        // Panes' hooks overlap; without this, one merges from a mailbox the
+        // other is replacing and writes back a title or model it dropped.
+        let path = self
+            .root
+            .join(format!("{}.observation.lock", provider.source()));
+        let _lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .and_then(|file| file.lock().map(|()| file))
+            .with_context(|| format!("lock {}", path.display()))?;
         let session_id = statusline_session_id(observation);
         if let Some(session_id) = session_id {
             if let Some(cache) = snapshot
@@ -418,6 +431,33 @@ impl CacheStore {
                     .entry(session_id.clone())
                     .or_insert_with(|| context.clone());
             }
+            // One mailbox serves every Agy pane: another pane's observation
+            // must not erase this pane's conversation title. This payload
+            // alone speaks for its own conversation, an emptied title too.
+            let current = observation.get("conversation_id").and_then(Value::as_str);
+            for (conversation_id, title) in &previous_snapshot.session_summaries {
+                if Some(conversation_id.as_str()) == current {
+                    continue;
+                }
+                snapshot
+                    .session_summaries
+                    .entry(conversation_id.clone())
+                    .or_insert_with(|| title.clone());
+            }
+            // A mailbox written before titles were stored has its title only
+            // in the raw payload this one replaces: keep it for that chat.
+            if let Some(previous) = previous.as_ref().filter(|_| provider == Provider::Agy) {
+                if let Some((id, Some(title))) =
+                    crate::providers::agy::conversation_title(&previous.payload)
+                {
+                    if Some(id) != current {
+                        snapshot
+                            .session_summaries
+                            .entry(id.to_string())
+                            .or_insert_with(|| title.to_string());
+                    }
+                }
+            }
         }
         if let Some(session_id) = session_id {
             if let Some(context) = snapshot.context.clone() {
@@ -439,9 +479,18 @@ impl CacheStore {
             quota_scope,
             Self::now_unix(),
         );
-        let current_session_ids = session_id
+        let mut current_session_ids = session_id
             .map(|session_id| vec![session_id.to_string()])
             .unwrap_or_default();
+        // Agy titles are keyed by conversation, which the hook does not use as
+        // its session id; stamp it so title eviction follows recency too.
+        if let Some(conversation_id) = observation
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .filter(|id| provider == Provider::Agy && !id.is_empty() && Some(*id) != session_id)
+        {
+            current_session_ids.push(conversation_id.to_string());
+        }
         prune_session_diagnostics(&mut snapshot, &current_session_ids, Self::now_unix());
         let saved = StatuslineObservation {
             snapshot,
@@ -1009,6 +1058,21 @@ impl CacheStore {
         Ok(now_unix.saturating_sub(last) < interval_seconds)
     }
 
+    /// Whether the statusLine hook may have rewritten the mailbox since the
+    /// last refresh attempt (or there was none). Equal times count: a coarse
+    /// clock can stamp both alike, and a spare re-read is only a local read.
+    pub fn statusline_newer_than_refresh(&self, provider: Provider) -> bool {
+        let modified = |path: PathBuf| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        match (
+            modified(self.statusline_observation_path(provider)),
+            modified(self.refresh_marker_path(provider)),
+        ) {
+            (Some(observation), Some(attempt)) => observation >= attempt,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
     pub fn mark_refresh(&self, provider: Provider, now_unix: u64) -> Result<()> {
         self.ensure()?;
         fs::write(self.refresh_marker_path(provider), now_unix.to_string())
@@ -1174,6 +1238,7 @@ fn mark_collector_state(mut snapshot: ProviderSnapshot, observation: &Path) -> P
         let state = crate::configure::agy::collector_state(observation);
         snapshot.collector_disabled = state.disabled;
         snapshot.settings_model = state.settings_model;
+        snapshot.statusline_off_since = state.statusline_off_since;
     }
     snapshot
 }
@@ -1570,11 +1635,16 @@ fn prune_session_diagnostics(
             .values()
             .any(|mapped| mapped == scope)
     });
+    // Agy titles only: other providers' summaries keep their own lifetime.
+    if snapshot.provider == Provider::Agy {
+        prune_session_map(&mut snapshot.session_summaries, current_session_ids, seen);
+    }
     snapshot.session_seen_unix.retain(|id, _| {
         snapshot.session_models.contains_key(id)
             || snapshot.session_contexts.contains_key(id)
             || snapshot.session_windows.contains_key(id)
             || snapshot.session_quota_scopes.contains_key(id)
+            || (snapshot.provider == Provider::Agy && snapshot.session_summaries.contains_key(id))
     });
 }
 

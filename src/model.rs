@@ -735,6 +735,10 @@ pub struct ProviderSnapshot {
     /// pane last observed before that write. Never persisted.
     #[serde(skip)]
     pub settings_model: Option<(String, u64)>,
+    /// Set on load while Agy's `/statusline` is off: when it was turned off.
+    /// A conversation not observed since then has gone quiet. Never persisted.
+    #[serde(skip)]
+    pub statusline_off_since: Option<u64>,
 }
 
 impl ProviderSnapshot {
@@ -760,6 +764,7 @@ impl ProviderSnapshot {
             account_id: None,
             collector_disabled: false,
             settings_model: None,
+            statusline_off_since: None,
         }
     }
 
@@ -901,6 +906,34 @@ impl ProviderSnapshot {
             }
             _ => None,
         }
+    }
+
+    /// Agy's own title for the conversation Herdr says a pane is running.
+    ///
+    /// Exact key only: unlike model and context, a title is never bridged to
+    /// the sole observed conversation, so a pane that moved to an untitled
+    /// conversation shows none rather than the previous one's. Hidden while
+    /// `/statusline` is off, when titles stop updating.
+    pub fn session_title(&self, conversation_id: &str) -> Option<&str> {
+        if self.collector_disabled {
+            return None;
+        }
+        // Off while another Agy still reports: only a conversation observed
+        // after the toggle is live. Both times are whole seconds, so the same
+        // second is unknown order and counts as silenced (the next report of
+        // a live pane lands in a later second).
+        if let Some(off) = self.statusline_off_since {
+            if self
+                .session_seen_unix
+                .get(conversation_id)
+                .is_none_or(|seen| *seen <= off)
+            {
+                return None;
+            }
+        }
+        self.session_summaries
+            .get(conversation_id)
+            .map(String::as_str)
     }
 
     /// Return freshness evidence for one Claude session-local quota window.
@@ -1942,6 +1975,45 @@ mod tests {
                 .context_for_session(Some(herdr_id))
                 .map(|context| context.used_percent),
             Some(3.427886962890625)
+        );
+    }
+
+    #[test]
+    fn agy_disabled_collector_hides_the_session_title() {
+        let mut snapshot = ProviderSnapshot::new(Provider::Agy, Vec::new(), 1).session_local();
+        snapshot.session_summaries.insert(
+            "conversation-a".to_string(),
+            "Reply Study Command".to_string(),
+        );
+        assert_eq!(
+            snapshot.session_title("conversation-a"),
+            Some("Reply Study Command")
+        );
+        // Exact conversation only: the sole stored title is not borrowed.
+        assert_eq!(snapshot.session_title("conversation-b"), None);
+
+        snapshot.collector_disabled = true;
+        assert_eq!(snapshot.session_title("conversation-a"), None);
+
+        // Off, but another Agy keeps the collector live: only a conversation
+        // observed since the toggle keeps its title.
+        snapshot.collector_disabled = false;
+        snapshot.statusline_off_since = Some(1_000);
+        snapshot
+            .session_seen_unix
+            .insert("conversation-a".to_string(), 999);
+        assert_eq!(snapshot.session_title("conversation-a"), None);
+        // Same second as the toggle: order unknown, so silenced.
+        snapshot
+            .session_seen_unix
+            .insert("conversation-a".to_string(), 1_000);
+        assert_eq!(snapshot.session_title("conversation-a"), None);
+        snapshot
+            .session_seen_unix
+            .insert("conversation-a".to_string(), 1_001);
+        assert_eq!(
+            snapshot.session_title("conversation-a"),
+            Some("Reply Study Command")
         );
     }
 

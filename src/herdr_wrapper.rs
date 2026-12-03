@@ -14,6 +14,11 @@ fn bind_agy_quota_session(pane: &mut AgentPane) {
     if pane.harness != Harness::Agy {
         return;
     }
+    pane.agy_conversation = pane
+        .session
+        .as_ref()
+        .and_then(AgentSession::id)
+        .map(str::to_string);
     pane.session = Some(AgentSession {
         kind: Some("id".to_string()),
         value: pane.pane_id.clone(),
@@ -63,6 +68,7 @@ mod tests {
                 value: value.to_string(),
             }),
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -77,6 +83,11 @@ mod tests {
         assert_eq!(
             pane.session.as_ref().and_then(AgentSession::id),
             Some("w1:p7")
+        );
+        // The conversation stays readable for its title.
+        assert_eq!(
+            pane.agy_conversation.as_deref(),
+            Some("subagent-conversation")
         );
     }
 

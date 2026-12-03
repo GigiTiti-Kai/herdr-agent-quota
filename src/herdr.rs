@@ -25,7 +25,7 @@ const SUMMARY_TITLE: &str = "quota";
 /// not free: it is compared on every refresh and it competes for Herdr's
 /// 16-token report budget. Add a name here only together with the field that
 /// fills it.
-const METADATA_TOKEN_NAMES: [&str; 58] = [
+const METADATA_TOKEN_NAMES: [&str; 59] = [
     "quota_group",
     "quota_group_gap",
     "quota_group_tail",
@@ -81,6 +81,8 @@ const METADATA_TOKEN_NAMES: [&str; 58] = [
     "quota_share_month_unknown",
     "quota_topic",
     "quota_error",
+    // Agy's conversation title; Herdr shows it instead of the terminal title.
+    SESSION_TITLE_TOKEN,
     HEADROOM_TOKEN,
     STACK_TOKEN,
     NEST_GAP_TOKEN,
@@ -96,6 +98,8 @@ const METADATA_TOKEN_NAMES: [&str; 58] = [
 /// costs no extra writes — the value only moves when a quota token beside it
 /// moves anyway.
 pub(crate) const HEADROOM_TOKEN: &str = "quota_headroom";
+/// Herdr's fixed name for a pane-reported session title. Agy panes only.
+const SESSION_TITLE_TOKEN: &str = "session_title";
 /// Agent-view sort key that keeps same-Space same-vendor panes adjacent:
 /// `{group_headroom:03}{harness:02}{role}{own:03}`. Not rendered.
 pub(crate) const STACK_TOKEN: &str = "quota_stack";
@@ -281,6 +285,9 @@ pub struct AgentPane {
     pub harness: Harness,
     pub session: Option<AgentSession>,
     pub session_summary: String,
+    /// Herdr's own `agent_session` id of an Agy pane: the conversation it runs.
+    /// Kept because `session` is rebound to the pane id for quota lookup.
+    pub agy_conversation: Option<String>,
     pub topic: String,
     pub tokens: BTreeMap<String, String>,
     /// From Herdr `agent_status`. Drives brand-icon colour and the watch pulse.
@@ -1019,6 +1026,7 @@ fn collect_agent_panes(value: &Value, panes: &mut Vec<AgentPane>) {
                         harness,
                         session,
                         session_summary,
+                        agy_conversation: None,
                         // Preserve the last published topic during quota-only
                         // refreshes. Agent events refresh it from pane output.
                         topic,
@@ -1230,6 +1238,10 @@ fn publish_pane_tokens_inner(
             PaneQuotaUpdate::Clear => desired_cleared_quota(pane),
             PaneQuotaUpdate::Preserve => pane.tokens.clone(),
         };
+        // A pane that stopped running Agy must not keep naming its old chat.
+        if pane.harness != Harness::Agy {
+            desired.remove(SESSION_TITLE_TOKEN);
+        }
         let role = vendor_row_for(wide, &nesting, &pane.pane_id);
         // A Codex helper is a separately steerable seat even when it shares
         // account quota with the workspace head. Keep its own identity line.
@@ -2177,6 +2189,11 @@ fn desired_tokens(
         values.quota_month_severity,
     );
     insert_optional_token(&mut tokens, "quota_topic", topic);
+    insert_optional_token(
+        &mut tokens,
+        SESSION_TITLE_TOKEN,
+        &truncate_topic(&strip_control_chars(&values.session_title)),
+    );
     if let Some(error) = &values.quota_error {
         tokens.insert("quota_error".to_string(), error.clone());
     }
@@ -3009,6 +3026,7 @@ mod tests {
                     },
                     session: None,
                     session_summary: String::new(),
+                    agy_conversation: None,
                     topic: String::new(),
                     tokens: desired,
                     status: AgentStatus::Idle,
@@ -3609,6 +3627,7 @@ mod tests {
                 value: value.to_string(),
             }),
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -3692,6 +3711,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -3721,6 +3741,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::from([(HEADROOM_TOKEN.to_string(), "046".to_string())]),
             status: AgentStatus::Idle,
@@ -3734,6 +3755,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::from([(HEADROOM_TOKEN.to_string(), "046".to_string())]),
             status: AgentStatus::Idle,
@@ -3787,6 +3809,7 @@ mod tests {
                 harness: Harness::Claude,
                 session: None,
                 session_summary: String::new(),
+                agy_conversation: None,
                 topic: String::new(),
                 tokens: BTreeMap::new(),
                 status: AgentStatus::Idle,
@@ -3800,6 +3823,7 @@ mod tests {
                 harness: Harness::Claude,
                 session: None,
                 session_summary: String::new(),
+                agy_conversation: None,
                 topic: String::new(),
                 tokens: BTreeMap::new(),
                 status: AgentStatus::Idle,
@@ -3822,6 +3846,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Done,
@@ -3835,6 +3860,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -3858,6 +3884,7 @@ mod tests {
             harness: Harness::Codex,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -3989,6 +4016,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -4071,6 +4099,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -4107,6 +4136,7 @@ mod tests {
             harness: Harness::Codex,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::from([
                 (HEADROOM_TOKEN.to_string(), "000".to_string()),
@@ -4123,6 +4153,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::from([
                 (HEADROOM_TOKEN.to_string(), "016".to_string()),
@@ -4398,6 +4429,7 @@ mod tests {
             harness: Harness::Hermes,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status,
@@ -4499,6 +4531,7 @@ mod tests {
             harness: Harness::Codex,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::from([(HEADROOM_TOKEN.to_string(), headroom.to_string())]),
             status: AgentStatus::Idle,
@@ -4510,6 +4543,65 @@ mod tests {
         let none = BTreeMap::new();
         apply_group_and_icon(desired, pane, &none, &none, &none, VendorRow::Flat, None);
         desired.get("quota_icon").cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn session_title_is_reported_and_cleared_when_the_conversation_has_none() {
+        let shape = SidebarShape::default();
+        let mut values = MetadataTokens::unavailable(Provider::Agy, "x");
+        values.session_title = "A".to_string();
+        let titled = desired_tokens(&values, "", shape);
+        assert_eq!(titled.get("session_title").map(String::as_str), Some("A"));
+
+        let mut pane = group_pane("w1:p1", "001");
+        pane.harness = Harness::Agy;
+        pane.tokens = titled;
+        values.session_title.clear();
+        let untitled = desired_tokens(&values, "", shape);
+        assert!(!untitled.contains_key("session_title"));
+        assert!(!metadata_matches(&pane.tokens, &untitled));
+        assert!(metadata_report_names(&pane, &untitled).contains(&"session_title"));
+    }
+
+    /// The fullest Agy pane is over Herdr's 16-name budget; a new title still
+    /// goes out, because unchanged window rows are given up first.
+    #[test]
+    fn a_new_session_title_survives_the_report_budget() {
+        let mut pane = group_pane("w1:p1", "001");
+        pane.harness = Harness::Agy;
+        pane.tokens = [
+            "quota_group",
+            "quota_group_tail",
+            "quota_icon",
+            "quota_provider",
+            "quota_model",
+            "quota_provider_model",
+            "quota_topic",
+            "quota_context",
+            "quota_cache",
+            "quota_cache_ttl",
+            "quota_cache_state",
+            "quota_5h_normal",
+            "quota_week_normal",
+            "quota_week_scoped_normal",
+            "quota_month_normal",
+            HEADROOM_TOKEN,
+            STACK_TOKEN,
+            NEST_GAP_TOKEN,
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), "x".to_string()))
+        .collect();
+        let mut desired = pane.tokens.clone();
+        desired.insert(
+            SESSION_TITLE_TOKEN.to_string(),
+            "Reply Study Command".to_string(),
+        );
+        // A window that moved in the same pass is the one that lags instead.
+        desired.insert("quota_5h_normal".to_string(), "y".to_string());
+        let names = metadata_report_names(&pane, &desired);
+        assert_eq!(names.len(), MAX_METADATA_TOKENS);
+        assert!(names.contains(&SESSION_TITLE_TOKEN), "{names:?}");
     }
 
     /// An Agy pane's icon carries its own pool's band; status still wins in
@@ -4831,6 +4923,7 @@ mod tests {
                     harness: Harness::Codex,
                     session: None,
                     session_summary: String::new(),
+                    agy_conversation: None,
                     topic: String::new(),
                     tokens: BTreeMap::new(),
                     status: AgentStatus::Idle,
@@ -4844,6 +4937,7 @@ mod tests {
                     harness: Harness::Claude,
                     session: None,
                     session_summary: String::new(),
+                    agy_conversation: None,
                     topic: String::new(),
                     tokens: BTreeMap::new(),
                     status: AgentStatus::Idle,
@@ -4857,6 +4951,7 @@ mod tests {
                     harness: Harness::OpenCode,
                     session: None,
                     session_summary: String::new(),
+                    agy_conversation: None,
                     topic: String::new(),
                     tokens: BTreeMap::new(),
                     status: AgentStatus::Idle,
@@ -5156,6 +5251,7 @@ mod tests {
             harness: Harness::Claude,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::from([(String::from("quota_badge"), String::from("[A]"))]),
             status: AgentStatus::Idle,
@@ -5207,6 +5303,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -5258,6 +5355,7 @@ mod tests {
             harness: Harness::Claude,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -5540,6 +5638,7 @@ mod tests {
             harness: Harness::Claude,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens: BTreeMap::new(),
             status: AgentStatus::Idle,
@@ -5639,6 +5738,7 @@ mod tests {
             harness: Harness::Claude,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens,
             status: AgentStatus::Idle,
@@ -5891,6 +5991,7 @@ mod tests {
             harness: Harness::Grok,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens,
             status: AgentStatus::Idle,
@@ -5939,6 +6040,7 @@ mod tests {
             harness: Harness::Codex,
             session: None,
             session_summary: String::new(),
+            agy_conversation: None,
             topic: String::new(),
             tokens,
             status: AgentStatus::Idle,
