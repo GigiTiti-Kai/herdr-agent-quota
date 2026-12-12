@@ -31,6 +31,24 @@ fn bind_agy_quota_sessions(panes: &mut [AgentPane]) {
     }
 }
 
+pub(crate) fn active_agy_panes(
+    snapshot: &serde_json::Value,
+    attention: &crate::cache::IconAttention,
+) -> Vec<AgentPane> {
+    let mut panes = Vec::new();
+    for agent in snapshot["agents"].as_array().into_iter().flatten() {
+        if agent["agent"].as_str().and_then(Harness::from_agent_name) == Some(Harness::Agy)
+            && agent["pane_id"]
+                .as_str()
+                .is_some_and(|id| attention.working.contains(id) || attention.unseen.contains(id))
+        {
+            collect_agent_panes(agent, &mut panes);
+        }
+    }
+    bind_agy_quota_sessions(&mut panes);
+    panes
+}
+
 pub fn list_agent_state() -> Result<AgentState> {
     let mut state = crate::herdr_base::list_agent_state()?;
     bind_agy_quota_sessions(&mut state.panes);

@@ -1677,6 +1677,70 @@ fn delayed_workspace_focus_does_not_repaint_a_green_pane() {
 }
 
 #[test]
+fn agy_watch_publishes_a_late_title_once_without_waiting_for_quota() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("icon-attention.json"),
+        r#"{"working":["w1:p1"],"last_focused":"w1:p1"}"#,
+    )
+    .unwrap();
+    let (herdr, log, _, _) = install_logged_herdr_and_codex(root, "{}", None);
+    let mut script = fs::OpenOptions::new().append(true).open(&herdr).unwrap();
+    script.write_all(br#"
+cd "$HERDR_PLUGIN_STATE_DIR" || exit 1
+case "$1 $2" in
+  "api snapshot")
+    tokens='{}'
+    if test -f reported; then tokens='{"session_title":"New"}'; fi
+    printf '{"result":{"snapshot":{"focused_pane_id":"w1:p1","agents":[{"agent":"agy","agent_status":"working","pane_id":"w1:p1","agent_session":{"kind":"id","value":"chat-a"},"tokens":%s}]}}}\n' "$tokens" ;;
+  "pane report-metadata") touch reported ;;
+esac
+"#).unwrap();
+    drop(script);
+    fs::create_dir(root.join("agy-titles")).unwrap();
+    let mut watcher = isolated_plugin_command()
+        .args([
+            "watch",
+            "--provider",
+            "agy",
+            "--interval-seconds",
+            "30",
+            "--defer",
+        ])
+        .env("HERDR_PLUGIN_STATE_DIR", root)
+        .env("HERDR_PLUGIN_CONFIG_DIR", root)
+        .env("HERDR_BIN_PATH", herdr)
+        .env("XDG_STATE_HOME", root)
+        .env("HERDR_AGENT_QUOTA_AGENTS", "agy")
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut written = false;
+    while Instant::now() < deadline {
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        if !written && calls.contains("api snapshot") {
+            fs::write(root.join("agy-titles/chat-a"), "New\n").unwrap();
+            written = true;
+        }
+        if calls.matches("api snapshot").count() >= 4 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = watcher.kill();
+    watcher.wait().unwrap();
+    let calls = fs::read_to_string(log).unwrap();
+    assert_eq!(
+        calls.matches("--token session_title=New").count(),
+        1,
+        "{calls}"
+    );
+    assert_eq!(calls.matches("pane report-metadata").count(), 1, "{calls}");
+    assert!(!calls.contains("agent list") && !calls.contains("pane read"));
+}
+
+#[test]
 fn watcher_acknowledges_focus_change_even_without_a_focus_event() {
     let state = tempdir().unwrap();
     fs::write(

@@ -138,7 +138,7 @@ pub fn watch(providers: &[Provider], interval_seconds: Option<u64>, defer: bool)
     let started_millis = CacheStore::now_millis();
     let interval = Duration::from_secs(interval_seconds);
     if defer {
-        wait_for_watch_tick(&cache, interval, started_at, started_millis);
+        wait_for_watch_tick(&cache, interval, started_at, started_millis, providers);
     }
     let mut previous_active = event_json()
         .as_ref()
@@ -179,7 +179,7 @@ pub fn watch(providers: &[Provider], interval_seconds: Option<u64>, defer: bool)
                 if last_inventory.elapsed() >= MAX_ACTIVE_TURN_WATCH {
                     break;
                 }
-                wait_for_watch_tick(&cache, interval, started_at, started_millis);
+                wait_for_watch_tick(&cache, interval, started_at, started_millis, providers);
                 continue;
             }
         };
@@ -248,7 +248,7 @@ pub fn watch(providers: &[Provider], interval_seconds: Option<u64>, defer: bool)
         {
             break;
         }
-        wait_for_watch_tick(&cache, interval, started_at, started_millis);
+        wait_for_watch_tick(&cache, interval, started_at, started_millis, providers);
     }
     Ok(())
 }
@@ -320,7 +320,9 @@ fn watch_pass_ids(
             }
             continue;
         }
-        if cached_quota_is_stale(cache, pane, now, row, workspace) {
+        if agy_title_change(cache, pane).is_some()
+            || cached_quota_is_stale(cache, pane, now, row, workspace)
+        {
             affected.push(pane.pane_id.clone());
         }
     }
@@ -532,6 +534,7 @@ fn wait_for_watch_tick(
     interval: Duration,
     started_at: SystemTime,
     started_millis: u64,
+    providers: &[Provider],
 ) {
     let deadline = Instant::now() + interval;
     while Instant::now() < deadline {
@@ -545,7 +548,7 @@ fn wait_for_watch_tick(
         {
             break;
         }
-        poll_focus_once(cache);
+        poll_watch_snapshot(cache, providers);
         thread::sleep(
             Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
         );
@@ -554,17 +557,50 @@ fn wait_for_watch_tick(
 
 /// Herdr 0.9 can change TUI focus without delivering a focus hook. Sample the
 /// metadata-only snapshot between quota polls, and repaint only on a change.
-fn poll_focus_once(cache: &CacheStore) {
+fn poll_watch_snapshot(cache: &CacheStore, providers: &[Provider]) {
     let attention = cache.icon_attention();
     if attention.working.is_empty() && attention.unseen.is_empty() {
         return;
     }
-    let Ok(Some(pane_id)) = focused_pane_in_snapshot(None, None) else {
+    let sequence = CacheStore::now_millis();
+    let Ok(snapshot) = crate::herdr::api_snapshot() else {
         return;
     };
-    if attention.last_focused.as_deref() != Some(pane_id.as_str()) {
-        let _ = paint_focus_icons(cache, Some(&pane_id));
+    if let Some(pane_id) = snapshot["focused_pane_id"].as_str() {
+        if attention.last_focused.as_deref() != Some(pane_id) {
+            let _ = paint_focus_icons(cache, Some(pane_id));
+        }
     }
+    // agy-title can run after the working event. Reuse this snapshot without
+    // fetching quota or waking the full publish pass every second.
+    if !providers.contains(&Provider::Agy)
+        || !AgentSelection::from_args_or_env(&[]).contains(&Harness::Agy)
+    {
+        return;
+    }
+    for pane in crate::herdr::active_agy_panes(&snapshot, &attention) {
+        if let Some(title) = agy_title_change(cache, &pane) {
+            let _ = crate::herdr::report_session_title(&pane.pane_id, title, sequence);
+        }
+    }
+}
+
+fn agy_title_change(cache: &CacheStore, pane: &AgentPane) -> Option<String> {
+    if pane.harness != Harness::Agy {
+        return None;
+    }
+    let snapshot = match cache.load(Provider::Agy).ok()? {
+        Some(snapshot) if !snapshot.usable_for_account(None, None) => return None,
+        Some(snapshot) => snapshot,
+        None => cache.unobserved(Provider::Agy),
+    };
+    let title = pane
+        .agy_conversation
+        .as_deref()
+        .and_then(|id| agy_session_title(cache, &snapshot, id))
+        .map(|title| crate::herdr::session_title_token(&title))
+        .filter(|title| !title.trim().is_empty());
+    (pane.tokens.get("session_title") != title.as_ref()).then(|| title.unwrap_or_default())
 }
 
 /// Refresh working, settling, or expired-quota targets, then publish that
@@ -1040,6 +1076,10 @@ fn agy_session_title(
     if snapshot.collector_disabled {
         return None;
     }
+    let file = agy_title_file(conversation);
+    if file.is_some() && snapshot.statusline_off_since.is_none() {
+        return file;
+    }
     let observation = cache
         .load_statusline_observation(Provider::Agy)
         .ok()
@@ -1055,7 +1095,7 @@ fn agy_session_title(
         .as_ref()
         .and_then(crate::providers::agy::conversation_title);
     let newest_is_this = newest.is_some_and(|(id, _)| id == conversation);
-    if let Some(title) = agy_title_file(conversation) {
+    if let Some(title) = file {
         // Same `/statusline` off rule as the statusLine titles: the newest
         // payload's conversation is live, others need a later observation.
         return (newest_is_this || !stored.session_title_hidden(conversation)).then_some(title);
@@ -4158,6 +4198,31 @@ mod tests {
             PaneQuotaUpdate::Replace(values) => values.session_title,
             other => panic!("expected replaced values, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn agy_idle_watch_repairs_title_only_changes_without_a_quota_snapshot() {
+        let dir = tempdir().unwrap();
+        let cache = CacheStore::new(dir.path());
+        let mut pane = test_pane_with_session("w1:p1", Harness::Agy, "w1:p1");
+        pane.agy_conversation = Some("new-chat".into());
+        pane.tokens
+            .insert("session_title".into(), "old chat".into());
+        let affected = |pane: &AgentPane, provider| {
+            watch_pass_ids(
+                &cache,
+                std::slice::from_ref(pane),
+                &[provider],
+                &[],
+                &[],
+                &mut BTreeMap::new(),
+                SUMMARY_NOW,
+            )
+        };
+        assert!(affected(&pane, Provider::Codex).is_empty());
+        assert_eq!(affected(&pane, Provider::Agy), ["w1:p1"]);
+        pane.tokens.clear();
+        assert!(affected(&pane, Provider::Agy).is_empty());
     }
 
     #[test]

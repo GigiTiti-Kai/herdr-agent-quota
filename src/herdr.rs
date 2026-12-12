@@ -872,12 +872,7 @@ pub fn current_focused_pane() -> Result<Option<(String, Harness)>> {
         .map(|harness| (pane_id.to_string(), harness)))
 }
 
-/// Resolve a workspace/tab focus event to that tab's focused pane. Ignore a
-/// delayed event once the session has focused somewhere else.
-pub fn focused_pane_in_snapshot(
-    workspace_id: Option<&str>,
-    tab_id: Option<&str>,
-) -> Result<Option<String>> {
+pub(crate) fn api_snapshot() -> Result<Value> {
     let executable = crate::herdr::executable();
     let output = Command::new(executable)
         .args(["api", "snapshot"])
@@ -886,9 +881,21 @@ pub fn focused_pane_in_snapshot(
     if !output.status.success() {
         anyhow::bail!("Herdr api snapshot failed with {}", output.status);
     }
-    let value: Value =
+    let mut value: Value =
         serde_json::from_slice(&output.stdout).context("parse Herdr focus snapshot")?;
-    let snapshot = value.pointer("/result/snapshot").unwrap_or(&value);
+    Ok(match value.pointer_mut("/result/snapshot") {
+        Some(snapshot) => snapshot.take(),
+        None => value,
+    })
+}
+
+/// Resolve a workspace/tab focus event to that tab's focused pane. Ignore a
+/// delayed event once the session has focused somewhere else.
+pub fn focused_pane_in_snapshot(
+    workspace_id: Option<&str>,
+    tab_id: Option<&str>,
+) -> Result<Option<String>> {
+    let snapshot = api_snapshot()?;
     if workspace_id
         .is_some_and(|id| snapshot.get("focused_workspace_id").and_then(Value::as_str) != Some(id))
         || tab_id
@@ -939,7 +946,7 @@ pub fn refresh_pane_topic(pane: &mut AgentPane) {
     }
 }
 
-fn collect_agent_panes(value: &Value, panes: &mut Vec<AgentPane>) {
+pub(crate) fn collect_agent_panes(value: &Value, panes: &mut Vec<AgentPane>) {
     match value {
         Value::Object(map) => {
             let pane_id = map
@@ -1403,6 +1410,31 @@ fn icon_tokens_match(
     ICON_TOKEN_NAMES
         .into_iter()
         .all(|name| current.get(name) == desired.get(name))
+}
+
+pub(crate) fn session_title_token(title: &str) -> String {
+    truncate_topic(&strip_control_chars(title))
+}
+
+pub(crate) fn report_session_title(pane_id: &str, title: String, sequence: u64) -> Result<()> {
+    let executable = executable();
+    if pane_is_scrolled(&executable, pane_id) {
+        return Ok(());
+    }
+    let mut desired = BTreeMap::new();
+    insert_optional_token(&mut desired, SESSION_TITLE_TOKEN, &title);
+    if !report_metadata(
+        &executable,
+        "pane",
+        pane_id,
+        PLUGIN_ID,
+        [SESSION_TITLE_TOKEN],
+        &desired,
+        sequence,
+    )? {
+        anyhow::bail!("Herdr title report failed for {pane_id}");
+    }
+    Ok(())
 }
 
 fn report_icon_metadata(
@@ -2192,7 +2224,7 @@ fn desired_tokens(
     insert_optional_token(
         &mut tokens,
         SESSION_TITLE_TOKEN,
-        &truncate_topic(&strip_control_chars(&values.session_title)),
+        &session_title_token(&values.session_title),
     );
     if let Some(error) = &values.quota_error {
         tokens.insert("quota_error".to_string(), error.clone());
